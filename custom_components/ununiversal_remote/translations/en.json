@@ -3,9 +3,9 @@
     "step": {
       "init": {
         "title": "Bluetooth handheld",
-        "description": "Choose the firmware type and enter its Home Assistant Bluetooth address. For stock ARM, also enter the first six bytes of the SwitchBot manufacturer data for the same device. The Almost Universal handheld profile uses Bluetooth only.",
+        "description": "For a command-only handheld, select Stock ARM v4.8 · Almost Universal handheld and enter the Bluetooth address and first six bytes of SwitchBot manufacturer data for the same device. Leave both blank to design and test menus without a handset.",
         "data": {
-          "ble_mode": "Firmware type",
+          "ble_mode": "Transport",
           "ble_address": "Bluetooth address",
           "stock_manufacturer_id": "Stock manufacturer ID",
           "mqtt_enabled": "Enable MQTT simulator transport"
@@ -13,6 +13,7 @@
       }
     },
     "error": {
+      "unsupported_profile": "Select the supported stock handheld or the MQTT simulator.",
       "invalid_address": "Enter this handheld's Bluetooth address as shown by Home Assistant.",
       "invalid_manufacturer_id": "Enter the first six bytes as 12 hexadecimal digits."
     }
@@ -21,8 +22,8 @@
     "step": {
       "user": {
         "title": "Set up Almost Universal",
-        "description": "Optionally choose a switch for soft key A. Open Remote Menus after setup to edit the menu.",
-        "data": {"remote_id": "Remote ID", "switch_entity": "First switch (optional)"}
+        "description": "Open Remote Menus after setup to design and test. Use Configure to connect a stock v4.8 handheld. The optional switch is used by the legacy simulator.",
+        "data": {"remote_id": "Remote ID", "switch_entity": "Legacy simulator switch (optional)"}
       }
     },
     "error": {

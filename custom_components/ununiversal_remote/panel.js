@@ -225,7 +225,13 @@ class AlmostUniversalPanel extends HTMLElement {
       if (climate && previous.states[climate] !== hass.states[climate]) this.refreshPreview();
     }
     if (previous && !this.$("#builder-workspace").hidden) {
-      this.$("#builder-workspace").firstChild?.portable.refresh(previous.states, hass.states);
+      const builder = this.$("#builder-workspace").firstChild?.portable;
+      const reconnected = previous.connected === false && hass.connected !== false;
+      const connectionChanged = previous.connection !== hass.connection;
+      if (connectionChanged) builder?.resetLive();
+      builder?.setOffline(hass.connected === false);
+      if (reconnected || connectionChanged) builder?.refreshHandheldStatus();
+      builder?.refresh(reconnected ? undefined : previous.states, hass.states);
     }
   }
 
@@ -235,6 +241,10 @@ class AlmostUniversalPanel extends HTMLElement {
 
   connectedCallback() {
     if (this.ha && !this.started) this.hass = this.ha;
+  }
+
+  disconnectedCallback() {
+    this.$("#builder-workspace").firstChild?.portable.disarm();
   }
 
   call(action, data) {
@@ -257,6 +267,7 @@ class AlmostUniversalPanel extends HTMLElement {
         this.$("main").hidden = this.$("#save").hidden = true;
         this.$("#handheld-workspace").hidden = false;
         this.$("#handheld-modes").hidden = false;
+        if (!configuration.ble_address) await this.openBuilder();
         return;
       }
       this.selected = this.menu.home;
@@ -277,16 +288,14 @@ class AlmostUniversalPanel extends HTMLElement {
     this.stockKeys = configuration.stock_keys;
     this.stockMarker = configuration.ble_mode === "stock_v48";
     this.$("#add").hidden = this.$("#export").hidden = Boolean(this.stockKeys);
-    this.$("#handheld-draft").hidden = Boolean(this.stockKeys);
+    this.$("#handheld-draft").hidden = configuration.ble_supported;
     this.$("#save").disabled = true;
     this.$("#export").disabled = false;
     this.$("#reload").hidden = true;
-    this.$("#connection").textContent = this.stockMarker
-      ? "Stock ARM v4.8 · Only soft key A sends an action. Screen navigation is preview only."
-      : this.stockKeys ? "Stock ARM v4.8 · The handheld supplies the Home and Controls layout." : [
-      `MQTT remote ID · ${configuration.remote_id}`,
-      configuration.ble_address && `Bluetooth · ${configuration.ble_address}`,
-    ].filter(Boolean).join(" · ");
+    this.$("#connection").textContent = configuration.ble_supported
+      ? (configuration.ble_active ? "Stock ARM v4.8 connected" : "Stock ARM v4.8 · Handheld disconnected")
+      : configuration.ble_address ? "Previous Bluetooth configuration is inactive in this beta"
+      : configuration.mqtt_enabled ? `MQTT simulator · ${configuration.remote_id}` : "Home Assistant only";
   }
 
   async toggleHandheldDraft() {
@@ -310,7 +319,7 @@ class AlmostUniversalPanel extends HTMLElement {
   }
 
   async mountHandheldDraft(configuration) {
-    await import("/ununiversal_remote/handheld-draft.js?v=0.1.6-au");
+    await import("/ununiversal_remote/handheld-draft.js?v=0.1.19-beta.1");
     const draft = element("almost-universal-handheld-draft");
     if (configuration) {
       draft.configureMatched(
@@ -329,13 +338,25 @@ class AlmostUniversalPanel extends HTMLElement {
     this.$("#builder-workspace-button").setAttribute("aria-pressed", String(open));
     this.$("#fixed-workspace-button").setAttribute("aria-pressed", String(!open));
     this.$("#handheld-workspace").hidden = open;
-    this.$("#builder-workspace").hidden = !open;
-    if (open) this.$("#builder-workspace").firstChild?.portable.refresh();
+    const workspace = this.$("#builder-workspace");
+    const draft = workspace.firstChild;
+    const entering = open && workspace.hidden;
+    if (entering) draft?.portable.showWorkspace("page");
+    workspace.hidden = !open;
+    if (open) {
+      if (entering) draft?.$('[data-workspace][aria-pressed="true"]')?.focus({ preventScroll: true });
+      draft?.portable.setOffline(this.ha.connected === false);
+      draft?.portable.refresh();
+    } else draft?.portable.disarm();
   }
 
   async openBuilder() {
     const workspace = this.$("#builder-workspace");
-    if (workspace.firstChild) return this.showBuilder(true);
+    if (workspace.firstChild) {
+      this.showBuilder(true);
+      workspace.firstChild.portable.refreshHandheldStatus();
+      return;
+    }
     const button = this.$("#builder-workspace-button");
     const status = this.$("#workspace-status");
     this.wantBuilder = true;
@@ -343,7 +364,7 @@ class AlmostUniversalPanel extends HTMLElement {
     status.textContent = "Loading draft…";
     try {
       const [{ MenuBuilder }, saved] = await Promise.all([
-        import("/ununiversal_remote/menu-builder.js?v=0.1.6-au"), this.call("draft_get"),
+        import("/ununiversal_remote/menu-builder.js?v=0.1.19-beta.1"), this.call("draft_get"),
       ]);
       const element_ = element("almost-universal-handheld-draft");
       element_.portable = new MenuBuilder(element_, (action, data) => this.call(action, data), () => this.ha.states, saved);

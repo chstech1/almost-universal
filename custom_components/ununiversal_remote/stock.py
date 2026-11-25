@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from struct import unpack_from
+from time import monotonic
 
 from .ble import ActiveMenu, BleRemote
 from .menu import CONTROLS, validate_menu
@@ -20,6 +21,8 @@ A_PRESSED = bytes.fromhex("7e 00 00 00 55 52 2d 41 2d 31")
 MANUFACTURER = 2409
 V1_PREFIX = b"\x7e\x00\x00\x00UR\x01\x01"
 TV_ENTRY_PREFIX = b"\x7e\x00\x00\x00UR\x01\x02\x03\x00"
+AUTHORED_PREFIX = b"\x7e\x00\x00\x00UR\x01"
+AUTHORED_TILE_KIND, AUTHORED_BUTTON_KIND = 0x11, 0x12
 RESERVED_CONTROLS = (5, 6, 14)
 STOCK_HARD_KEYS = tuple(
     key for index, key in enumerate(CONTROLS, 1)
@@ -28,6 +31,7 @@ STOCK_HARD_KEYS = tuple(
 # Watch TV reports remain unchanged. D, power, KATA, and wheel are local or stock.
 HANDHELD_CONTROLS = (1, 2, 3, *range(7, 14), *range(15, 20))
 HANDHELD_KEYS = tuple(CONTROLS[index - 1] for index in HANDHELD_CONTROLS)
+AUTHORED_BUTTONS = (1, 2, 3, *range(7, 12), *range(15, 20))
 COVER_KEYS = {
     "soft_1": ("open", ("open_cover", "script")),
     "soft_2": ("close", ("close_cover", "script")),
@@ -164,18 +168,24 @@ def decode_stock_page_entry(data, mode):
     return None
 
 
+def decode_authored_action(data, mode):
+    """Decode the stock notification envelope shared by authored gestures."""
+    if mode != STOCK_HANDHELD_MODE or len(data) != 20 or not data.startswith(AUTHORED_PREFIX):
+        return None
+    kind, page, slot, timestamp, tag = unpack_from("<BBBI6s", data, 7)
+    if page and slot and (kind == AUTHORED_TILE_KIND or kind == AUTHORED_BUTTON_KIND and slot in AUTHORED_BUTTONS):
+        return kind, page, slot, timestamp, tag
+    return None
+
+
 class StockRemote(BleRemote):
     """Connect to the selected stock device and accept its configured DSP reports."""
 
     services = STOCK_SERVICES
 
-    def __init__(self, hass, entry, address, on_event, live_text, manufacturer_id, mode):
-        super().__init__(hass, entry, address, on_event, live_text)
+    def __init__(self, hass, entry, address, on_event, manufacturer_id):
+        super().__init__(hass, entry, address, on_event)
         self.manufacturer_id = manufacturer_id
-        self.mode = mode
-
-    def _matcher(self):
-        return {"address": self.address, "connectable": True}
 
     def _find_device(self):
         info = self.bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
@@ -194,6 +204,7 @@ class StockRemote(BleRemote):
         version = None
         recent = deque(maxlen=128)
         recent_entries = deque(maxlen=128)
+        recent_authored = deque(maxlen=128)
         query_sent = False
 
         def notification(characteristic, value):
@@ -201,21 +212,27 @@ class StockRemote(BleRemote):
             if self.client is not client or not client.is_connected:
                 return
             data = bytes(value)
-            if (query_sent and version is None and len(data) == 20
-                    and data[:4] == b"\x01\x00\x00\x00"):
-                version = data[5]
-                self.wake.set()
+            if query_sent and len(data) == 20 and data[:4] == b"\x01\x00\x00\x00":
+                if version is None:
+                    version = data[5]
+                    self.wake.set()
             elif self.active is not None:
-                if decode_stock_page_entry(data, self.mode) is not None:
+                if report := decode_authored_action(data, STOCK_HANDHELD_MODE):
+                    # One timestamp is one gesture even if the focus changes during a hold.
+                    gesture = report[3], report[4]
+                    if gesture not in recent_authored:
+                        recent_authored.append(gesture)
+                        self._notification(client, data, received_at=monotonic())
+                    return
+                if decode_stock_page_entry(data, STOCK_HANDHELD_MODE) is not None:
                     cache = recent_entries
-                elif decode_stock_event(data, self.mode) is not None:
-                    cache = recent if self.mode != STOCK_MODE else None
+                elif decode_stock_event(data, STOCK_HANDHELD_MODE) is not None:
+                    cache = recent
                 else:
                     return
-                if cache is not None:
-                    if data in cache:
-                        return
-                    cache.append(data)
+                if data in cache:
+                    return
+                cache.append(data)
                 self._notification(client, data)
 
         async with asyncio.timeout(10):

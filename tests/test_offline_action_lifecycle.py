@@ -246,23 +246,35 @@ class TestActionLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_reload_cycles_keep_profile_action_and_remove_old_subscribers_and_tasks(self):
         prior = []
-        for mode, screen in ((STOCK_HANDHELD_MODE, 3), (STOCK_V1_MODE, 2), (STOCK_HANDHELD_MODE, 3)):
+        for _ in range(3):
             link = Link()
-            remote = await self.setup(link, mode=mode)
+            remote = await self.setup(link)
             await self.armed(remote, link)
             self.assertEqual(len(self.subscribers), 1)
             for old, frame in prior:
                 old.send(frame)
-            current = press(screen)
+            current = press()
             link.send(current)
             await self.drain(remote)
             self.assertEqual(self.actions, [EFFECT] * (len(prior) + 1))
             prior.append((link, current))
             # A notification can be queued just before teardown.
-            link.send(press(screen, stamp=43))
+            link.send(press(stamp=43))
             await self.unload()
             self.assertFalse(link.is_connected)
             self.assertFalse(self.subscribers)
             self.assertTrue(all(task.done() for task in [*remote.ble.tasks, remote.worker]))
             self.assertNotIn(DOMAIN, self.hass.data)
             self.assertEqual(self.actions, [EFFECT] * len(prior))
+
+    async def test_unavailable_legacy_radio_profile_preserves_saved_bindings(self):
+        remote = await self.setup(mode=STOCK_V1_MODE)
+        self.assertIsNone(remote.ble)
+        self.assertFalse(remote.configuration()["ble_supported"])
+        self.assertFalse(self.subscribers)
+        before = remote.editor_menu
+        await remote.save(before, remote.revision)
+        await self.unload()
+        stock = await self.setup()
+        self.assertEqual(stock.stock_menus[STOCK_V1_MODE], before)
+        self.assertEqual(stock.editor_menu["screens"]["tv"]["buttons"]["soft_1"]["effect"], EFFECT)

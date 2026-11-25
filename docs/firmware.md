@@ -99,8 +99,8 @@ python worws_ota.py inspect WoRWS-v4.8-DSP-OTA-TEST.CANDIDATE.zip
 
 An initial test that sent the modified DSP and stock ARM rebooted with a blank display. A full stock restore brought the screen back. The next test sent the modified DSP together with stock RES and ARM, and the spare rebooted and displayed **OTA TEST** on the charging screen. The cause of the earlier blank screen remains open.
 
-## Replacement ARM prototype
+## Command-only beta firmware
 
 The bench decision was to start from retail v4.8 and modify the DSP first. This keeps the stock ARM code that owns Bluetooth, normal update entry, and the KATA + Reset recovery service used for the full v4.8 restore. A full restore writes the stock RES, DSP, and ARM in that order and verifies normal v4.8 Bluetooth and a working screen. The app-origin DSP-only path passed physical tests while retaining the stock ARM image. The passive red-icon and advertisement check after the label test verified recovery entry on that build.
 
-The replacement V06 ARM build is a separate FR5080 SDK application with its own Home Assistant BLE service, menu rendering, and input handling. It drives the LCD from the ARM and holds the display DSP in reset. The Cortex-M3 emulator exercised GATT, menu activation, two fresh soft A presses, and disconnect behavior. Home Assistant host tests routed those events to a simulated switch. Porting the retail updater into this image was discussed and remains unimplemented. The replacement image remains offline. Physical boot and an independent wired ARM restore are still unverified. [Replacement ARM source, build and limits](../firmware/v06/README.md)
+The fixed-profile beta uses the original stock ARM. Its local rebuild and preflight verify the exact DSP member, the fixed 112-sector extent and the complete stock rollback package. See the [command-only beta build, matching Home Assistant mode and installation limits](write-only-beta-firmware.md).

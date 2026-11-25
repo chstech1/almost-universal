@@ -1,0 +1,18 @@
+handheld_actions:
+  name: Handheld authored actions
+  description: Enable, inspect, or disable the saved authored actions for a matching command-only DSP deployment.
+  fields:
+    mode:
+      name: Mode
+      required: true
+      selector:
+        select:
+          options:
+            - enable
+            - status
+            - disable
+    manifest:
+      name: Deployment manifest
+      description: The private authored_actions_v1 manifest supplied with your matching DSP build. Required for Enable.
+      selector:
+        object:

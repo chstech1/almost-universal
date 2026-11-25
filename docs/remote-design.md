@@ -1,13 +1,13 @@
 # Home Assistant activity remote
 
-Home Assistant owns activities, menus, and button mappings. The replacement firmware renders a title and optional status text. The editor preview places up to four shortcut labels inside the display, directly above their physical keys. The current ARM build is a bench prototype for screen rendering, local input, and Bluetooth. Handheld IR and power management remain work in progress. [Firmware status](../firmware/v06/README.md)
+The write-only beta pairs a fixed-profile DSP with stock v4.8 ARM. Use Home Assistant to bind its physical controls, or use Menu Builder to design, preview and export drafts. [Beta setup](write-only-beta-home-assistant.md) · [Firmware compatibility](write-only-beta-firmware.md)
 
 ## Set up the menu editor
 
 1. Copy the repo’s `custom_components/ununiversal_remote` folder into your Home Assistant config directory under `custom_components`, then restart Home Assistant.
-2. In **Settings → Devices & services**, add **Almost Universal**. Give your remote an ID such as `living_room`. Use this ID in the MQTT client too.
-3. Open **Remote Menus** in the sidebar. **Home** displays **TV**, **Lights**, and **Temp** above soft keys A, B, and C. The fourth slot is blank. Each key opens its own activity screen, where soft key D shows **Back** and returns to Home. Device actions start unassigned.
-4. Try the draft in **Remote preview**, then save it. The preview follows navigation and shows the action that would run. Saved menus are kept in Home Assistant and restored on restart.
+2. In **Settings → Devices & services**, add **Almost Universal**. Give your remote an ID such as `living_room`.
+3. Open **Remote Menus** in the sidebar. Use **Fixed bindings** for the command-only handset. Open **Menu Builder** for the Page Designer, Flow Design and Preview & Test workspaces.
+4. Try the draft in the preview, then save it. The preview follows navigation and shows the action that would run. Saved menus are kept in Home Assistant and restored on restart.
 
 Any binding can open a screen, run an action, or do both. The action choices include toggling a light or switch, running a Home Assistant script, activating a scene, or adjusting a thermostat. Bluetooth actions run in Home Assistant. Use a Home Assistant script for IR through an HA-managed blaster, or use the named IR command for the legacy MQTT simulator. A script can coordinate several devices.
 
@@ -18,7 +18,7 @@ Any binding can open a screen, run an action, or do both. The action choices inc
 
 </details>
 
-On **Temp**, choose a thermostat before assigning temperature actions. You can map Channel to the heat target and Volume to the cool target. In heat/cool mode both targets are sent together. The display shows the state that the thermostat reports back, and each queued adjustment reads the confirmed state. In a single heat or cool mode, only the matching keys change its setpoint.
+In the **Climate** template, choose a thermostat for the Home Assistant preview and draft actions. The fixed-profile beta handset shows a Climate placeholder.
 
 ## Preview the approved handheld menu
 
@@ -28,15 +28,11 @@ In Menu mode, the physical Back key restores the last screen and its focus. In T
 
 ## Connect a Bluetooth handheld
 
-This section covers the replacement-ARM URM1 service. For a spare with stock ARM v4.8 and a DSP prototype, use the [Stock ARM BLE setup and deployment guide](stock-arm-ble.md).
-
-1. Let Home Assistant discover the powered handheld using its Bluetooth integration. Use an existing connectable adapter or an active ESPHome Bluetooth proxy in range. [Home Assistant Bluetooth](https://www.home-assistant.io/integrations/bluetooth/) · [ESPHome Bluetooth proxy](https://esphome.io/components/bluetooth_proxy/)
-2. Open the discovered **Almost Universal** integration. Optionally select a switch in **First switch** to start with a one-button Home menu. On an existing integration, choose the handheld from **Configure**. Keep **Bluetooth off** to continue with the MQTT simulator alone.
-3. In **Remote Menus**, edit the shortcuts or open **More physical keys** to bind hardware controls on a screen. Soft key D and the hard Back key are editable. **Export saved menu** downloads the exact handheld menu as `menu-<revision>.urm`. When connected, the integration synchronizes the saved menu automatically.
-
-For the first switch check on an existing installation, add a test screen or use an empty slot on an existing screen. Choose **Shortcut 1**, enter **Lights** as the label, set **Action** to **Toggle switch**, and pick a test switch. Choose **Press** under **Run action on**. Link the new screen from a free Home slot if needed, then save. Tap A once to toggle the light and a second time to restore it. Holding A and releasing it should produce one toggle in total. The preview simulates the result.
+Use a connectable Home Assistant Bluetooth adapter or an active ESPHome Bluetooth proxy. In **Configure**, select **Stock ARM v4.8 · Almost Universal handheld** and match the address and manufacturer identifier to the same handset. Start with one reversible action under **Fixed bindings**. [First press and reconnect check](write-only-beta-home-assistant.md#connect-and-test-the-fixed-beta-dsp)
 
 ### Bluetooth wire contract
+
+This is the historical replacement-ARM URM1 prototype. The command-only beta uses the [stock v4.8 event contract](../firmware/dsp-v48/PROTOCOL.md#almost-universal-handheld-staging-contract).
 
 The service UUID is `13f70001-7e61-4c69-9a28-9d39a8d01001`. Replace `0001` with `0002` for the control characteristic (write with response), `0003` for input notifications, and `0004` for status reads. Integers are little-endian. Home Assistant uses control writes up to 20 bytes for the minimum ATT MTU.
 
@@ -47,6 +43,8 @@ The service UUID is `13f70001-7e61-4c69-9a28-9d39a8d01001`. Replace `0001` with 
 - **Control** begins with opcode `01` + revision and u16 total size, followed by `02` + u16 byte offset and data chunks, then `03` to commit. `04` + revision activates the session on every connection or menu change. `05` + u32 current screen index + u8 byte offset sends live thermostat text in UTF-8 segments. Offset zero replaces the current live text.
 
 ## MQTT and the simulator
+
+The existing MQTT simulator remains available for development. The write-only handset beta uses direct Bluetooth.
 
 Configure the built-in MQTT integration first for live presses. If you add MQTT after setting up the remote, reload **Almost Universal** from Devices & services. The editor preview also works during a broker disconnect.
 

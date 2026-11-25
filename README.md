@@ -2,13 +2,21 @@
 
 **Making the SwitchBot Universal Remote live up to its name.**
 
-We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth. Home Assistant stores the action bindings and provides a draft editor for future editable handheld screens.
+We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth.
+
+## Write-only beta
+
+The beta targets the **W4600000 REV V06** with stock **v4.8 ARM and resources** and the matching command-only display firmware. The handset sends button events over Bluetooth and Home Assistant runs the assigned actions. The ARM retains stock KATA recovery and the stock updater.
+
+Home Assistant can edit and preview draft menus and run explicitly enabled test actions. Draft exports are files. Live device status, artwork and menu delivery to the handset are part of separate read/write development.
+
+Start with the [matching firmware and compatibility guide](docs/write-only-beta-firmware.md) and the [Home Assistant setup guide](docs/write-only-beta-home-assistant.md). Pairing a stock handset alone does not install the command-only display firmware. [Version history](CHANGELOG.md)
 
 ![Component side of the opened SwitchBot Universal Remote, showing the battery and V06 main board](images/component-side.jpg)
 
 ## Current hardware milestone
 
-The V06 spare runs **Almost Universal**, a custom DSP menu alongside stock v4.8 ARM Bluetooth and recovery firmware. Physical buttons controlled an office light, a fan, a blind, paired curtains, and Vizio volume and mute through Home Assistant Bluetooth with MQTT off. A follow-up build displayed the compact Activities header and the stock battery icon. [November 20 progress and remaining work](docs/progress-2026-11-20.md) · [Bench evidence](docs/first-hardware-milestone.md#current-evidence)
+The V06 spare ran a custom DSP menu alongside stock v4.8 ARM Bluetooth and recovery firmware. Physical buttons controlled an office light, a fan, a blind, paired curtains, and Vizio volume and mute through Home Assistant Bluetooth with MQTT off. These results are from earlier bench builds. [Bench evidence](docs/first-hardware-milestone.md#current-evidence)
 
 | Activities | Room controls | Blinds | Watch TV |
 | --- | --- | --- | --- |
@@ -32,18 +40,11 @@ On macOS, run `python worws_ota.py scan --normal` to find a running remote or `p
 
 ## Build menus in Home Assistant
 
-Copy `custom_components/ununiversal_remote` into your Home Assistant config directory under `custom_components` and restart Home Assistant. Add **Almost Universal** under **Settings → Devices & services → Add integration**, then open **Remote Menus** in the sidebar. Use **Fixed bindings** for the stock-ARM bench profiles. **Menu builder** saves, imports, exports, and previews draft layouts in Home Assistant. Pushing those drafts to the stock-ARM handset remains in development.
+Copy `custom_components/ununiversal_remote` into your Home Assistant config directory under `custom_components` and restart Home Assistant. Add **Almost Universal** under **Settings → Devices & services → Add integration**, then open **Remote Menus** in the sidebar. Use **Fixed bindings** for the matching fixed firmware profile. **Menu builder** saves, imports, exports, and previews draft layouts in Home Assistant.
 
-Home Assistant can use an existing Bluetooth adapter or active proxy. For the stock v4.8 ARM bench setup, identify the spare and select a matching fixed profile. Bluetooth works independently of MQTT. [Stock handheld setup](docs/stock-handheld-ha.md)
+Home Assistant can use an existing Bluetooth adapter or active proxy. Select the profile that matches the installed DSP. This beta uses direct Bluetooth with MQTT off. [Stock handheld setup](docs/stock-handheld-ha.md)
 
-For testing over MQTT, configure Home Assistant’s MQTT integration and install `paho-mqtt` in a local Python environment to run the simulator.
-
-```sh
-python -m pip install paho-mqtt
-python tools/simulate_remote.py mqtt.example.local living_room --username your-user
-```
-
-You can also add this repo as a HACS custom repository of type **Integration**. The Office hardware test used integration 0.1.4. The 0.1.6 source here was tested offline against Home Assistant Core 2026.11.2. [Setup, MQTT contract, and testing](docs/remote-design.md) · [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
+When the beta is published, add this repo as a HACS custom repository of type **Integration** and select the named prerelease. The earlier Office hardware test used integration 0.1.4. [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
 
 ## Explore the project
 
@@ -51,7 +52,6 @@ You can also add this repo as a HACS custom repository of type **Integration**. 
 - [First Home Assistant hardware milestone and recovery checklist](docs/first-hardware-milestone.md)
 - [Teardown photos, UART findings, and the complete U6 flash map](docs/hardware-and-dumping.md)
 - [Stock image analysis, Bluetooth uploader, and custom firmware experiment](docs/firmware.md)
-- [Replacement ARM firmware, build instructions, and emulator test](firmware/v06/README.md)
 - [Home Assistant integration, menu preview, and transport](docs/remote-design.md)
 - [SHA-256 manifest for the reference downloads](docs/SHA256SUMS)
 

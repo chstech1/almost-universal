@@ -2,25 +2,67 @@
 
 import asyncio
 from copy import deepcopy
+from dataclasses import asdict, replace
 from struct import pack
 from tempfile import TemporaryDirectory
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.components.media_player import MediaPlayerEntityFeature
 
-from custom_components.ununiversal_remote.menu import SAMPLE_MENU, validate_menu
+import custom_components.ununiversal_remote as integration
+from custom_components.ununiversal_remote.authored_actions import (
+    AUTHORED_BUTTON_EVENT, AUTHORED_TILE_EVENT, AuthoredActionsPin, authored_actions,
+)
+from custom_components.ununiversal_remote.menu import DOMAIN, SAMPLE_MENU, validate_menu
+from custom_components.ununiversal_remote.menu_draft import compile_summary, compose_layout
+from custom_components.ununiversal_remote.page_entry import ENTRY, PREFIX
 from custom_components.ununiversal_remote.remote import Remote
 from custom_components.ununiversal_remote.stock import (
-    A_PRESSED, HANDHELD_SAMPLE, MANUFACTURER, STOCK_HANDHELD_MODE, STOCK_MODE, STOCK_NOTIFY,
+    A_PRESSED, AUTHORED_PREFIX, HANDHELD_SAMPLE, MANUFACTURER, STOCK_HANDHELD_MODE, STOCK_MODE, STOCK_NOTIFY,
     STOCK_SAMPLE, STOCK_SERVICES, STOCK_V1_MODE, STOCK_WRITE, V1_PREFIX, V1_SAMPLE, VERSION_QUERY, StockRemote,
     decode_stock_event, stock_menu,
 )
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
 MANUFACTURER_ID = bytes.fromhex("001122334455")
-SWITCH = "switch.bench_test"
+SWITCH = "switch.fixture"
+LIGHTS = ("light.fixture_a", "light.fixture_b")
+
+
+def authored_draft():
+    return {
+        "format": "almost-universal-menu", "version": 4, "entry": 1, "next_page_id": 9,
+        "pages": {
+            "1": {"title": "Home", "layout": "tiles", "dpad": "cursor", "next_item_id": 3,
+                  "items": [{"id": 1, "label": "Lights", "link": 7}, {"id": 2, "label": "Music", "link": 8}]},
+            "7": {"title": "Lighting", "layout": "tiles", "dpad": "cursor", "next_item_id": 4, "theme": "forest",
+                  "items": [{"id": id_, "label": label, "action": {"kind": target.split(".")[0], "target": target}}
+                            for id_, (label, target) in enumerate(zip(("Switch", "Light A", "Light B"),
+                                                                     (SWITCH, *LIGHTS), strict=True), 1)]},
+            "8": {"title": "Music", "layout": "tiles", "dpad": "none", "next_item_id": 1, "items": []},
+        },
+    }
+
+
+def tile_report(tag, item, timestamp, page=7):
+    return authored_report(tag, 0x11, page, item, timestamp)
+
+
+def authored_pin(saved):
+    flow, _ = compile_summary(saved["draft"])
+    pin = AuthoredActionsPin(ADDRESS.lower(), MANUFACTURER_ID.hex(), saved["revision"], flow["layout_sha256"],
+                             bytes(range(32)).hex(), "")
+    return replace(pin, fingerprint=pin.sign(authored_actions(saved["draft"], flow["reachable"])))
+
+
+def authored_report(tag, kind, page, slot, timestamp):
+    return AUTHORED_PREFIX + pack("<BBBI6s", kind, page, slot, timestamp, tag)
 
 
 class StockGatt:
@@ -28,6 +70,7 @@ class StockGatt:
         self.is_connected = True
         self.version = version
         self.writes = []
+        self.write_times = []
         self.notifications = None
         self.on_disconnect = None
         self.writer = SimpleNamespace(uuid=STOCK_WRITE, properties=["write" if with_response else "write-without-response"])
@@ -46,6 +89,7 @@ class StockGatt:
     async def write_gatt_char(self, characteristic, value, *, response):
         assert characteristic is self.writer
         self.writes.append((value, response))
+        self.write_times.append(monotonic())
         self.send(A_PRESSED)
         self.send(bytes([1, 0, 0, 0, 0, self.version]) + bytes(14))
 
@@ -105,7 +149,7 @@ class TestStockRemote(unittest.IsolatedAsyncioTestCase):
             from custom_components.ununiversal_remote.protocol import compile_menu
 
             remote.ble = StockRemote(
-                hass, entry, address, remote._ble_event, remote._live_text, MANUFACTURER_ID, mode
+                hass, entry, address, remote._ble_event, MANUFACTURER_ID
             )
             remote.ble.set_package(compile_menu(remote.editor_menu))
             remote.ble.start(radio)
@@ -131,68 +175,287 @@ class TestStockRemote(unittest.IsolatedAsyncioTestCase):
             await remote.ble.events.join()
             await remote.effects.join()
 
-    async def test_marker_calls_native_switch_once_and_reconnect_does_not_replay(self):
-        first = StockGatt(with_response=False)
-        second = StockGatt()
-        remote, _, _, states = await self.make_remote(STOCK_MODE, [first, second])
+    async def test_handheld_status_reports_pending_reconnect_without_revalidating_or_writing(self):
+        first, second = StockGatt(), StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [first, second])
+        remote.hass.data[DOMAIN] = remote
         await self.wait_active(remote, first)
-        saved = remote.configuration()
-        saved["menu"] = deepcopy(saved["menu"])
-        saved["menu"]["screens"]["home"]["buttons"]["soft_1"]["effect"] = {
-            "kind": "switch", "target": SWITCH,
-        }
-        await remote.save(saved["menu"], saved["revision"])
-        self.assertEqual(remote.store.async_save.call_args.args[0]["menu"], validate_menu(SAMPLE_MENU))
-        await self.wait_active(remote, first)
-        version_frame = bytes.fromhex("01 00 00 00 61 30") + bytes(14)
-        for unrelated in [version_frame, A_PRESSED[:-1], A_PRESSED + b"\x00",
-                          A_PRESSED[:-1] + b"2", V1_PREFIX + pack("<BBI", 1, 1, 44)]:
-            first.send(unrelated)
-        await self.drain(remote)
-        self.assertEqual(states, [])
-        first.send(A_PRESSED)
-        await self.drain(remote)
-        self.assertEqual(states, ["on"])
-        first.send(A_PRESSED)  # Arrives before disconnect but has yet to be dispatched.
-        await first.disconnect()
-        await self.wait_active(remote, second)
-        first.send(A_PRESSED)  # Delayed callback on the old physical connection.
-        await self.drain(remote)
-        self.assertEqual(states, ["on"])
-        second.send(A_PRESSED)
-        await self.drain(remote)
-        self.assertEqual(states, ["on", "off"])
-        self.assertEqual(first.writes, [(VERSION_QUERY, False)])
-        self.assertEqual(second.writes, [(VERSION_QUERY, True)])
+        saved = await remote.drafts.save(authored_draft(), 0)
+        revision = saved["revision"]
+        pin = asdict(authored_pin(saved))
+        tag = AuthoredActionsPin.parse(pin).tag
+        admin = Context(user_id="test-admin")
 
-    async def test_versioned_press_routes_per_screen_and_discards_duplicates(self):
+        async def status():
+            result = asyncio.get_running_loop().create_future()
+            command = {"id": 1, "type": f"{DOMAIN}/draft_get"}
+            conn = SimpleNamespace(user=SimpleNamespace(is_admin=True),
+                                   send_result=lambda _, data: result.set_result(data))
+            integration.draft_get(remote.hass, conn, command)
+            response = await asyncio.wait_for(result, 2)
+            self.assertEqual(response["revision"], revision)
+            return response["handheld"]
+
+        expected = {"paired_address": ADDRESS, "connected": True, "acknowledged_revision": None,
+                    "pinned_revision": None, "dispatch_enabled": False, "dispatch_ready": False}
+        self.assertEqual(await status(), expected)
+        await remote.handheld_actions("enable", admin, pin)
+        self.assertEqual(await status(), {**expected, "pinned_revision": revision,
+                                          "dispatch_enabled": True, "dispatch_ready": True})
+        await first.disconnect()
+        self.assertEqual(await status(), {**expected, "connected": False, "dispatch_enabled": True})
+        await self.wait_active(remote, second)
+        self.assertEqual(await status(), {**expected, "dispatch_enabled": True})
+        self.assertIsNot(remote._authored_dispatch.activation, remote.ble.active)
+        self.assertEqual(changes, [])
+        self.assertEqual(first.writes, [(VERSION_QUERY, True)])
+        self.assertEqual(second.writes, [(VERSION_QUERY, True)])
+        second.send(tile_report(tag, 1, 20))
+        await self.drain(remote)
+        self.assertEqual(changes, ["on"])
+        self.assertEqual(await status(), {**expected, "pinned_revision": revision,
+                                          "dispatch_enabled": True, "dispatch_ready": True})
+
+    async def test_authored_entry_reports_are_inactive_on_the_stock_link(self):
         client = StockGatt()
-        remote, _, _, changes = await self.make_remote(STOCK_V1_MODE, [client])
+        remote, _, _, _ = await self.make_remote(STOCK_HANDHELD_MODE, [client])
         await self.wait_active(remote, client)
-        draft = deepcopy(remote.editor_menu)
-        for screen, key in (("controls", "soft_1"), ("home", "up")):
-            draft["screens"][screen]["buttons"].setdefault(key, {})["effect"] = {
-                "kind": "switch", "target": SWITCH,
-            }
-        await remote.save(draft, 4)
+        draft = authored_draft()
+        draft["pages"]["7"]["on_entry"] = {"kind": "script", "target": "script.fixture_entry"}
+        saved = await remote.drafts.save(draft, 0)
+        remote.hass.states.async_set("script.fixture_entry", "off")
+        run_entry = AsyncMock()
+        remote.hass.services.async_register("script", "fixture_entry", run_entry)
+        await remote.handheld_actions("enable", Context(user_id="test-admin"), asdict(authored_pin(saved)))
+
+        client.send(PREFIX + ENTRY.pack(7, 1, saved["revision"], 1))
+        await self.drain(remote)
+        run_entry.assert_not_awaited()
+        self.assertIsNone(remote.authored_status(saved["revision"])["acknowledged_revision"])
+
+    async def test_handheld_actions_service_requires_a_direct_admin_call(self):
+        client = StockGatt()
+        remote, _, _, _ = await self.make_remote(STOCK_HANDHELD_MODE, [client])
         await self.wait_active(remote, client)
-        for screen, control in ((1, 1), (2, 4), (1, 5), (2, 14), (3, 1), (2, 20)):
-            client.send(V1_PREFIX + pack("<BBI", screen, control, 8))
-        client.send(A_PRESSED)
+        pin = asdict(authored_pin(await remote.drafts.save(authored_draft(), 0)))
+        hass = remote.hass
+        hass.data[DOMAIN] = remote
+        hass.auth = SimpleNamespace(async_get_user=AsyncMock(return_value=SimpleNamespace(is_admin=False)))
+        hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
+        with patch.object(integration.websocket_api, "async_register_command"):
+            await integration.async_setup(hass, {})
+
+        async def call(context, mode="status", **data):
+            return await hass.services.async_call(DOMAIN, "handheld_actions", {"mode": mode, **data},
+                                                  blocking=True, context=context, return_response=True)
+
+        with self.assertRaises(Unauthorized):
+            await call(Context(user_id="not-admin"), "enable", manifest=pin)
+        with self.assertRaisesRegex(HomeAssistantError, "directly"):
+            await call(Context())
+        hass.auth.async_get_user.return_value.is_admin = True
+        with self.assertRaisesRegex(HomeAssistantError, "directly"):
+            await call(Context(user_id="admin", parent_id="automation"), "enable", manifest=pin)
+        admin = Context(user_id="admin")
+        self.assertFalse((await call(admin))["dispatch_enabled"])
+        self.assertTrue((await call(admin, "enable", manifest=pin))["dispatch_ready"])
+        with self.assertRaisesRegex(HomeAssistantError, "only when enabling"):
+            await call(admin, "disable", manifest=pin)
+        self.assertFalse((await call(admin, "disable"))["dispatch_enabled"])
+        self.assertFalse(hass.services.has_service(DOMAIN, "office_lights_bench"))
+
+    async def test_enabled_authored_repeats_and_revalidates_first_press_after_reconnect(self):
+        first, second = StockGatt(), StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [first, second])
+        await self.wait_active(remote, first)
+        saved = await remote.drafts.save(authored_draft(), 0)
+        manifest = asdict(authored_pin(saved))
+        tag = AuthoredActionsPin.parse(manifest).tag
+        admin = Context(user_id="test-admin")
+        with self.assertRaisesRegex(ValueError, "configured stock handheld"):
+            await remote.handheld_actions("enable", admin, {**manifest, "address": "ff:ee:dd:cc:bb:aa"})
+
+        first.send(tile_report(tag, 1, 10))
         await self.drain(remote)
         self.assertEqual(changes, [])
-        controls_a = V1_PREFIX + pack("<BBI", 2, 1, 0x12345678)
-        self.assertEqual(controls_a.hex(" "), "7e 00 00 00 55 52 01 01 02 01 78 56 34 12")
-        client.send(controls_a)
-        client.send(V1_PREFIX + pack("<BBI", 1, 9, 12))
-        client.send(controls_a)
+        await remote.handheld_actions("enable", admin, manifest)
+        async with remote.effect_lock:
+            for stamp in (10, 11, 11, 12):
+                first.send(tile_report(tag, 1, stamp))
+            await remote.ble.events.join()
+        await self.drain(remote)
+        self.assertEqual(changes, ["on"])
+        first.send(tile_report(tag, 1, 13))
         await self.drain(remote)
         self.assertEqual(changes, ["on", "off"])
+
+        async with remote.effect_lock:
+            first.send(tile_report(tag, 1, 14))
+            await remote.ble.events.join()
+            disconnected_at = monotonic()
+            await first.disconnect()
+            status = await remote.handheld_actions("status", admin)
+            self.assertTrue(status["dispatch_enabled"])
+            self.assertFalse(status["dispatch_ready"])
+            await self.wait_active(remote, second)
+            first.send(tile_report(tag, 1, 15))
+            second.send(tile_report(tag, 1, 16))
+            await remote.ble.events.join()  # The first press must validate the new activation itself.
+        await self.drain(remote)
+        self.assertGreaterEqual(monotonic() - disconnected_at, 2)
+        self.assertEqual(changes, ["on", "off", "on"])
+        status = await remote.handheld_actions("status", admin)
+        self.assertTrue(status["dispatch_ready"])
+        self.assertEqual(first.writes, [(VERSION_QUERY, True)])
+        self.assertEqual(second.writes, [(VERSION_QUERY, True)])
+
+        async with remote.effect_lock:
+            second.send(tile_report(tag, 1, 17))
+            await remote.ble.events.join()
+            edited = deepcopy(saved["draft"])
+            edited["pages"]["7"]["items"][0]["action"]["target"] = "switch.reassigned"
+            latest = await remote.drafts.save(edited, saved["revision"])
+        await self.drain(remote)
+        self.assertEqual(compose_layout(latest["draft"]), compose_layout(saved["draft"]))
+        self.assertEqual(changes, ["on", "off", "on"])
+        self.assertFalse((await remote.handheld_actions("status", admin))["dispatch_enabled"])
+        with self.assertRaisesRegex(ValueError, "revision differs"):
+            await remote.handheld_actions("enable", admin, manifest)
+
+    async def test_full_authored_map_dispatches_all_23_slots(self):
+        client = StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        draft = authored_draft()
+        pages = draft["pages"]
+        pages["1"]["items"] += [{"id": 3, "label": "Climate", "link": 5}, {"id": 4, "label": "TV", "link": 6}]
+        pages["1"]["next_item_id"] = 5
+        climate, media = "climate.fixture", "media_player.fixture"
+
+        def items(kinds, target):
+            return [{"id": id_, "label": kind.replace("_", " "), "action": {"kind": kind, "target": target}}
+                    for id_, kind in enumerate(kinds, 1)]
+
+        def controls(kinds):
+            return {key: {"label": key, "action": {"kind": kind, "target": media}} for key, kind in kinds.items()}
+
+        pages["5"] = {"title": "Climate", "layout": "tiles", "dpad": "cursor", "next_item_id": 5,
+                      "items": items(("heat_down", "heat_up", "cool_down", "cool_up"), climate)}
+        pages["6"] = {"title": "TV", "layout": "tiles", "dpad": "device", "next_item_id": 1, "items": [],
+                      "controls": controls({"soft_1": "media_on", "soft_2": "media_off", "soft_3": "media_pause",
+                                            "ok": "media_play", "mute": "mute_toggle", "volume_up": "volume_up",
+                                            "volume_down": "volume_down"})}
+        pages["8"] = {"title": "Music", "layout": "tiles", "dpad": "cursor", "next_item_id": 5,
+                      "items": items(("media_play", "media_pause", "volume_down", "volume_up"), media),
+                      "controls": controls({"soft_1": "media_previous", "soft_3": "media_next", "mute": "mute_toggle",
+                                            "volume_up": "volume_up", "volume_down": "volume_down", "ok": "media_play"})}
+        saved = await remote.drafts.save(draft, 0)
+        pin = authored_pin(saved)
+        slots = [(0x11, 5, slot) for slot in (1, 2, 3, 4)] + [(0x12, 6, slot) for slot in (1, 2, 3, 11, 15, 16, 17)]
+        slots += [(0x11, 7, slot) for slot in (1, 2, 3)] + [(0x11, 8, slot) for slot in (1, 2, 3, 4)]
+        slots += [(0x12, 8, slot) for slot in (1, 3, 15, 16, 17)]
+        self.assertEqual(set(pin.actions(saved)), set(slots))
+        changed = deepcopy(saved)
+        changed["draft"]["pages"]["8"]["controls"]["volume_up"]["action"]["target"] = "media_player.reassigned"
+        self.assertEqual(compose_layout(changed["draft"]), compose_layout(saved["draft"]))
+        with self.assertRaisesRegex(ValueError, "bindings differ"):
+            pin.actions(changed)
+
+        admin = Context(user_id="test-admin")
+        hass = remote.hass
+        calls, events = [], []
+        for event_type in (AUTHORED_BUTTON_EVENT, AUTHORED_TILE_EVENT):
+            self.addCleanup(hass.bus.async_listen(event_type, lambda event: events.append(event.data)))
+
+        @callback
+        def action(call):
+            self.assertEqual(call.context.user_id, admin.user_id)
+            self.assertEqual(call.context.parent_id, admin.id)
+            calls.append(call.service)
+            if call.domain == "climate":
+                current = hass.states.get(climate)
+                hass.states.async_set(climate, current.state, {**current.attributes, **call.data})
+
+        hass.states.async_set(climate, "heat_cool", {"supported_features": ClimateEntityFeature.TARGET_TEMPERATURE_RANGE,
+                               "target_temp_low": 65, "target_temp_high": 76, "min_temp": 50, "max_temp": 90,
+                               "target_temp_step": 1, "temperature_unit": "°F"})
+        hass.states.async_set(media, "playing", {"supported_features": sum(MediaPlayerEntityFeature),
+                                                 "volume_level": .35, "is_volume_muted": False})
+        for light in LIGHTS:
+            hass.states.async_set(light, "on")
+        hass.services.async_register("light", "toggle", action)
+        hass.services.async_register("climate", "set_temperature", action)
+        for service in ("turn_on", "turn_off", "media_pause", "media_play", "volume_mute", "volume_up", "volume_down",
+                        "media_previous_track", "media_next_track"):
+            hass.services.async_register("media_player", service, action)
+
+        client.send(authored_report(pin.tag, *slots[0], 50))
+        await self.drain(remote)
+        self.assertEqual(events, [])
+        await remote.handheld_actions("enable", admin, asdict(pin))
+        for stamp, slot in enumerate(slots, 0x12345700):
+            report = authored_report(pin.tag, *slot, stamp)
+            client.send(report)
+            client.send(report)
+        for invalid in ((0x12, 8, 11), (0x11, 1, 1), (0x12, 6, 4), (0x13, 8, 1)):
+            client.send(authored_report(pin.tag, *invalid, 99))
+        await self.drain(remote)
+        self.assertEqual([event["status"] for event in events], ["dispatched"] * 23)
+        self.assertEqual(sum("control_id" in event for event in events), 12)
+        self.assertEqual(calls[:4], ["set_temperature"] * 4)
+        self.assertIn("media_previous_track", calls)
+        self.assertIn("media_next_track", calls)
+        self.assertEqual(changes, ["on"])
+
+        await remote.handheld_actions("enable", admin, asdict(pin))
+        hass.states.async_set(media, "playing", {"supported_features": 0})
+        client.send(authored_report(pin.tag, 0x12, 8, 1, 300))
+        client.send(authored_report(b"badtag", 0x11, 7, 1, 301))
+        await self.drain(remote)
+        self.assertEqual(len(events), 24)
+        self.assertEqual(events[-1]["status"], "unsupported")
+        self.assertEqual(len(calls), 22)
+        self.assertEqual(changes, ["on"])
+        self.assertEqual(client.writes, [(VERSION_QUERY, True)])
+
+    async def test_authored_input_select_uses_the_same_planner_on_each_press(self):
+        client = StockGatt()
+        remote, _, _, _ = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        target = "input_select.activity"
+        draft = authored_draft()
+        draft["pages"]["7"]["items"][0]["action"] = {
+            "kind": "input_select", "target": target, "primary": "Music", "alternate": "Movie",
+        }
+        saved = await remote.drafts.save(draft, 0)
+        pin = authored_pin(saved)
+        hass = remote.hass
+        options = {"options": ["Music", "Movie", "Idle"]}
+        hass.states.async_set(target, "Idle", options)
+        calls = []
+
+        @callback
+        def select(call):
+            self.assertEqual(call.data["entity_id"], target)
+            calls.append(call.data["option"])
+            hass.states.async_set(target, calls[-1], options)
+
+        hass.services.async_register("input_select", "select_option", select)
+        admin = Context(user_id="test-admin")
+        await remote.handheld_actions("enable", admin, asdict(pin))
+        for stamp in (10, 10, 11):
+            client.send(tile_report(pin.tag, 1, stamp))
+            await self.drain(remote)
+        self.assertEqual(calls, ["Music", "Movie"])
+        hass.states.async_set(target, "Movie", {"options": ["Movie", "Idle"]})
+        client.send(tile_report(pin.tag, 1, 12))
+        await self.drain(remote)
+        self.assertEqual(calls, ["Music", "Movie"])
         self.assertEqual(client.writes, [(VERSION_QUERY, True)])
 
     async def test_wrong_stock_version_never_activates(self):
         client = StockGatt(version=47)
-        remote, _, _, states = await self.make_remote(STOCK_MODE, [client])
+        remote, _, _, states = await self.make_remote(STOCK_HANDHELD_MODE, [client])
         async with asyncio.timeout(2):
             while client.is_connected:
                 await asyncio.sleep(0.01)
@@ -455,7 +718,7 @@ class TestStockRemote(unittest.IsolatedAsyncioTestCase):
                     stock_menu(draft, STOCK_HANDHELD_MODE)
 
     async def test_association_requires_both_address_and_manufacturer_prefix(self):
-        remote, radio, _, _ = await self.make_remote(STOCK_MODE, [])
+        remote, radio, _, _ = await self.make_remote(STOCK_HANDHELD_MODE, [])
         for address, identifier in [
             (ADDRESS, bytes(6)), ("11:22:33:44:55:66", MANUFACTURER_ID),
         ]:

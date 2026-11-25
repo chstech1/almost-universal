@@ -2,7 +2,7 @@
 
 The SwitchBot W4600000 REV V06 candidate adds a two-screen color menu to the retail v4.8 DSP's stock **No Devices** page. The exact staged ZIP passed offline checks and the stock app-origin write, then left the physical panel blank with the backlight on. The next trial uses the smaller stock display checkpoint. [Display checkpoint and wake test](../dsp-v48-display-check/README.md)
 
-The stock-ARM approach keeps the code that hosts SwitchBot's KATA + Reset recovery on the spare. A previous full stock v4.8 recovery restored the working screen and normal Bluetooth response. The replacement ARM prototype has its own Home Assistant Bluetooth service, panel driver, companion scanner, and menu receiver. It has no retail recovery service, and a separate wired ARM restore remains unverified. [Stock recovery history](../../docs/firmware.md#bluetooth-recovery-uploader) · [Replacement ARM design](../v06/README.md)
+The stock-ARM approach keeps the code that hosts SwitchBot's KATA + Reset recovery on the spare. A previous full stock v4.8 recovery restored the working screen and normal Bluetooth response. The later fixed-profile beta uses the stock display and input path tested on the V06. [Stock recovery history](../../docs/firmware.md#bluetooth-recovery-uploader) · [Command-only beta firmware](../../docs/write-only-beta-firmware.md)
 
 ## Menu and controls
 

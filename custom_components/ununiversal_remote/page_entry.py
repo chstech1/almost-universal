@@ -7,7 +7,7 @@ from struct import Struct
 
 from homeassistant.exceptions import HomeAssistantError
 
-from .menu_draft import compose_layout, validate_draft
+from .menu_draft import compose_layout, describe_flow, validate_draft
 
 PREFIX = b"\x7e\0\0\0UR\x01\x10"
 ENTRY = Struct("<BBII")
@@ -20,14 +20,17 @@ LOGGER = logging.getLogger(__name__)
 class PageEntrySession:
     """One acknowledged draft on one verified connection activation."""
 
-    def __init__(self, activation, draft, generation, layout_sha256, is_active, run_effect):
-        draft = validate_draft(draft)
+    def __init__(self, activation, saved, generation, layout_sha256, is_active, run_effect, *, locked_snapshot):
+        draft = validate_draft(saved["draft"])
+        flow = describe_flow(draft)
         if (type(generation) is not int or not 1 <= generation <= 0xFFFFFFFF
-                or sha256(compose_layout(draft)).hexdigest() != layout_sha256):
+                or sha256(compose_layout(draft, flow)).hexdigest() != layout_sha256):
             raise ValueError("Page entry requires an acknowledged draft generation and layout.")
         self.activation = activation
+        self.revision = saved["revision"]
         self.generation = generation
-        self._pages = draft["pages"]
+        self._locked_snapshot = locked_snapshot
+        self._pages = {str(page): draft["pages"][str(page)] for page in flow["reachable"]}
         self._is_active = is_active
         self._run_effect = run_effect
         self._last_sequence = 0
@@ -38,11 +41,12 @@ class PageEntrySession:
     def close(self):
         self._closed = True
 
-    def _current(self, activation):
-        return not self._closed and activation is self.activation and self._is_active(activation)
+    @property
+    def active(self):
+        return not self._closed and self._is_active(self.activation)
 
     async def receive(self, activation, payload):
-        if (not self._current(activation) or not isinstance(payload, (bytes, bytearray))
+        if (activation is not self.activation or not self.active or not isinstance(payload, (bytes, bytearray))
                 or len(payload) != len(PREFIX) + ENTRY.size or not payload.startswith(PREFIX)):
             return False
         page, cause, generation, sequence = ENTRY.unpack_from(payload, len(PREFIX))
@@ -58,11 +62,16 @@ class PageEntrySession:
         self._pending += 1
         try:
             async with self._dispatch:
-                if not self._current(activation):
+                if not self.active:
                     return False
                 try:
+                    async with self._locked_snapshot() as saved:
+                        if saved["revision"] != self.revision:
+                            return False
+                    if not self.active:
+                        return False
                     await self._run_effect(action)
-                except (HomeAssistantError, ValueError, TimeoutError) as error:
+                except (HomeAssistantError, OSError, ValueError, TimeoutError) as error:
                     LOGGER.warning("Remote page-entry action failed: %s", error)
                     return False
                 return True
