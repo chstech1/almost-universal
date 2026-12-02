@@ -8,7 +8,7 @@ We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant acti
 
 ## Firmware and Home Assistant tracks
 
-- **Send-only (0.1.x).** The handset runs fixed menus and sends button presses to Home Assistant. The handset cannot read Home Assistant state. Version **0.1.19** pairs the fixed DSP firmware with the matching Home Assistant integration. [Branch and setup guides](https://github.com/chstech1/almost-universal/tree/send-only) · [0.1.19 download](https://github.com/chstech1/almost-universal/releases/tag/v0.1.19)
+- **Send-only (0.1.x).** The handset runs fixed menus and sends button presses to Home Assistant. The handset cannot read Home Assistant state. The send-only release pairs the fixed DSP firmware with the matching Home Assistant integration. [Branch and setup guides](https://github.com/chstech1/almost-universal/tree/send-only) · [Latest send-only release](https://github.com/chstech1/almost-universal/releases/latest)
 - **Read/write development (0.2.x).** Version **0.2.17** pairs the development integration with experimental ARM and DSP firmware for device control and live state on the remote. The first hardware milestone is a fresh Climate reading. [Branch and firmware documentation](https://github.com/chstech1/almost-universal/tree/read-write) · [0.2.17 source snapshot](https://github.com/chstech1/almost-universal/tree/v0.2.17)
 
 ## Current hardware milestone
