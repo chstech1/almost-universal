@@ -762,7 +762,7 @@
           entry.target = target;
           this.bindingsChanged();
         })));
-        group.append(el("p", "Requires a DSP with Watch TV entry reports. The fixed beta DSP has no entry report.", { class: "muted" }));
+        group.append(el("p", "Requires a DSP with Watch TV entry reports. The fixed send-only DSP has no entry report.", { class: "muted" }));
         fields.append(group);
       }
       const bindings = config.menu.screens[this.selected].buttons;

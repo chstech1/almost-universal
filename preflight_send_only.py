@@ -1,4 +1,4 @@
-"""Verify the single fixed-profile beta and its stock rollback offline."""
+"""Verify the single fixed-profile send-only DSP and its stock rollback offline."""
 
 import argparse
 from hashlib import sha256
@@ -15,7 +15,7 @@ BASELINE = (
     "a2ab84a42622850d866f86ab26825e5eea0fd94a6514d1ce1bafffde05d2645e",
     0x90CC4239,
 )
-BETA = (
+FIXED_DSP = (
     "b887ffddbef82a7ff78b23ee867b2424d2ce530754de32ffa82d76d3d9d3263c",
     "a114b96b245cd891562b7a6fb0956d62cedeb2231722ad3a7bfc270636517293",
     0xD863C472,
@@ -47,12 +47,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stock", type=Path, help="original stock v4.8 rollback ZIP")
     parser.add_argument("baseline", type=Path, help="locally rebuilt stockops.OFFLINE.zip")
-    parser.add_argument("beta", type=Path, help="locally rebuilt fixed-profile DSP ZIP")
+    parser.add_argument("firmware", type=Path, help="locally rebuilt fixed-profile DSP ZIP")
     args = parser.parse_args()
     try:
         stock_digest, stock, res_address = ota.deployment_package(args.stock)
         baseline = pinned_dsp(args.baseline, BASELINE, "stock-operations control")
-        dsp = pinned_dsp(args.beta, BETA, "command-only beta")
+        dsp = pinned_dsp(args.firmware, FIXED_DSP, "send-only release")
         page_size = ota.PAGE_SIZE
         if res_address != 0 or any((size + page_size - 1) // page_size != SECTORS
                                    for size in (len(stock["DSP.bin"]), len(dsp))):
@@ -65,8 +65,8 @@ def main():
     except (ota.OtaError, OSError, EOFError, RuntimeError, BadZipFile) as error:
         parser.exit(1, f"Error: {error}\n")
     print(f"Stock rollback verified {stock_digest}")
-    print(f"Fixed DSP verified {SIZE:,} bytes, {SECTORS} sectors, CRC {BETA[2]:08x}")
-    print(f"Fixed DSP ZIP SHA-256 {BETA[0]}")
+    print(f"Fixed DSP verified {SIZE:,} bytes, {SECTORS} sectors, CRC {FIXED_DSP[2]:08x}")
+    print(f"Fixed DSP ZIP SHA-256 {FIXED_DSP[0]}")
     print("Offline verification complete. Installation status is unverified.")
 
 

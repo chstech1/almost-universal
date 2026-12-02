@@ -78,7 +78,7 @@ Keep an existing sample stale after a disconnect or unavailable source until a v
 
 The reversed-byte model predicts the reported panel and idle color families. The first photo shows the focus and idle fills close together. A second focus position can confirm the visible change, and the firmware trace is needed to establish the conversion.
 
-**Offline verification.** The staging patch was tested in a temporary source copy. Xtensa/QEMU verified styling, geometry, Climate placeholder navigation, and TV packet routing. The design-only DSP builds to **458,712 bytes**, leaving **40 bytes** before `0x70000`. The legacy `--handheld-layout` build reproduced the installed candidate ZIP byte for byte. [Fixed-profile beta source and pins](write-only-beta-firmware.md)
+**Offline verification.** The staging patch was tested in a temporary source copy. Xtensa/QEMU verified styling, geometry, Climate placeholder navigation, and TV packet routing. The design-only DSP builds to **458,712 bytes**, leaving **40 bytes** before `0x70000`. The legacy `--handheld-layout` build reproduced the installed candidate ZIP byte for byte. [Fixed-profile beta source and pins](send-only-firmware.md)
 
 ## Stock color path and corrected build
 

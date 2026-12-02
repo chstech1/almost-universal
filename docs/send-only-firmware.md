@@ -1,12 +1,12 @@
-# Almost Universal command-only beta firmware
+# Almost Universal 0.1.19 send-only firmware
 
 **W4600000 REV V06 with stock v4.8 ARM.** Use the fixed-profile DSP and select **Almost Universal · Stock ARM v4.8** (`stock_v48_handheld`) in Home Assistant. The DSP handles navigation locally and sends button events to Home Assistant, where bindings run actions. The integration subscribes to stock Bluetooth notifications and uses the stock firmware-version query. The handset has fixed captions and a Climate placeholder. Home Assistant sends no live values, images, settings or menus to the handset in this profile.
 
 ## Tested firmware and profile
 
-The fixed profile is the exact image tested as **Office Controls**. Its screens and captions use generic device names, and its source has no user-specific bindings. On the V06 spare, the app-origin transfer wrote only `DSP.bin` at offset zero, returned `00 14 04 00` for the DSP CRC, and rendered the fixed menus after a plain Reset. Physical tests exercised Lights and Fan toggles, Blinds and Curtains Open, Close and Stop, and Watch TV volume and mute. The stock ARM and RES images stayed in place. The earlier full stock restore and passive KATA entry/return on other stock-ARM builds establish the recovery path. The exact fixed-profile build still lacks a separate passive KATA regression and an automatic-return observation. [Hardware evidence](first-hardware-milestone.md#current-evidence)
+The fixed profile uses the exact **Office Controls** image staged with integration `0.1.19-beta.1`. Its screens and captions use generic device names, and its source has no user-specific bindings. The supervised transfer writes only `DSP.bin` at offset zero and verifies CRC acknowledgement `00 14 04 00`. Earlier physical tests exercised the light and fan toggles, blind and curtain controls, and Watch TV volume and mute. The exact fixed profile still needs a separate passive KATA regression. [Hardware evidence](first-hardware-milestone.md#current-evidence)
 
-A later authored DSP passed a supervised transfer, passive KATA check and a subset of physical action tests with a privately paired layout and action map. The public beta uses the reproducible fixed profile. Menu Builder drafts, previews and exports remain in Home Assistant or in downloaded files. An export cannot be substituted for the fixed DSP ZIP or sent to the handset by this beta.
+A later authored DSP passed a supervised transfer, passive KATA check and a subset of physical action tests with a privately paired layout and action map. The 0.1.19 release uses the reproducible fixed profile. Menu Builder drafts, previews and exports remain in Home Assistant or in downloaded files. Use the fixed DSP ZIP for handset installation.
 
 | On the handset | Command | Example binding in Home Assistant |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ A later authored DSP passed a supervised transfer, passive KATA check and a subs
 | Room controls → Covers → Blinds or Curtains | A · Open, B · Close, C · Stop | A cover that supports those operations, or one script per key |
 | Watch TV | Soft A–C and supported hard keys | Scripts or switches, for example a volume script on Volume + |
 
-D returns locally from device pages. Hard Back also returns locally in room-device pages. In Watch TV, hard Back and Home are assignable TV commands and stay on that screen. Climate and Scenes are placeholders. Pressing OK to enter a page runs no bound action. The beta sends initial press events. Hold, release, wheel and page entry have no beta bindings, and the TV entry guard can suppress an immediate second OK. On, Off and KATA use their stock handlers. [Wire contract](../firmware/dsp-v48/PROTOCOL.md#almost-universal-handheld-staging-contract)
+D returns locally from device pages. Hard Back also returns locally in room-device pages. In Watch TV, hard Back and Home are assignable TV commands and stay on that screen. Climate and Scenes are placeholders. Pressing OK to enter a page runs no bound action. The fixed DSP sends initial press events. Hold, release, wheel and page entry have no fixed-profile bindings, and the TV entry guard can suppress an immediate second OK. On, Off and KATA use their stock handlers. [Wire contract](../firmware/dsp-v48/PROTOCOL.md#almost-universal-handheld-staging-contract)
 
 ## Rebuild and verify offline
 
@@ -51,7 +51,7 @@ patch -p1 -d "$build/base" -i "$patches/handheld-office-controls.OFFLINE.patch"
 python3 -B "$build/base/firmware/dsp-v48-native-menu/build.py" \
   "$build/color.zip" "$stock" "$build/stockops.OFFLINE.zip" "$splash" \
   --tool-prefix "$tools" --output "$build/fixed-controls.OFFLINE.zip"
-python3 -B preflight_write_only_beta.py "$stock" "$build/stockops.OFFLINE.zip" \
+python3 -B preflight_send_only.py "$stock" "$build/stockops.OFFLINE.zip" \
   "$build/fixed-controls.OFFLINE.zip"
 ```
 
@@ -74,4 +74,4 @@ The preflight verifies the full stock rollback ZIP, both pinned DSP archives and
 
 The supervised DSP-only run used a live stock v4.8 session above 20% battery. It matched a previously associated normal UUID, manufacturer data and distinct recovery UUID on the same Mac. It received the exact stock app-handoff ACK, closed normal GATT, observed a fresh matching recovery advertisement with KATA released, checked the DSP destination and final CRC, and checked the visible result. Those checks used a known, physically supervised V06 spare and a previously rehearsed full stock restore. To qualify a self-install path, repeat the workflow from an empty supported V06 using only released source. Verify that a new operator can establish the normal/recovery identity pair before writing, that timeout or ambiguous recovery never starts an erase, and that a failed first DSP boot can return to full working stock. The public branch retains the existing firmware write gates. [Related physical transfer and complete restore evidence](first-hardware-milestone.md#current-evidence)
 
-No device transfer or Home Assistant change was performed for this release preparation.
+On December 2, the V06 spare accepted this exact DSP, restarted automatically, and showed the Activities menu. The installed Home Assistant 0.1.17 integration reconnected. Physical action delivery with the 0.1.19 integration remains to be verified.

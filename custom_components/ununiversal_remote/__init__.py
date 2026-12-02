@@ -23,7 +23,7 @@ from .stock import STOCK_HANDHELD_MODE, STOCK_MODES
 
 PANEL = "remote-menus"
 MODULE_URL = "/ununiversal_remote/panel.js"
-EDITOR_VERSION = "0.1.19-beta.1"
+EDITOR_VERSION = "0.1.19"
 DRAFT_TEST = (DOMAIN, "draft_test")
 
 

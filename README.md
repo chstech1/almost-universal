@@ -4,13 +4,15 @@
 
 We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth.
 
-## Write-only beta
+## Send-only 0.1.19
 
-The beta targets the **W4600000 REV V06** with stock **v4.8 ARM and resources** and the matching command-only display firmware. The handset sends button events over Bluetooth and Home Assistant runs the assigned actions. The ARM retains stock KATA recovery and the stock updater.
+The 0.1.19 firmware and Home Assistant integration target the **W4600000 REV V06** with stock **v4.8 ARM and resources** and the matching command-only display firmware. The handset sends button events over Bluetooth and Home Assistant runs the assigned actions. The ARM retains stock KATA recovery and the stock updater.
 
 Home Assistant can edit and preview draft menus and run explicitly enabled test actions. Draft exports are files. Live device status, artwork and menu delivery to the handset are part of separate read/write development.
 
-Start with the [matching firmware and compatibility guide](docs/write-only-beta-firmware.md) and the [Home Assistant setup guide](docs/write-only-beta-home-assistant.md). Pairing a stock handset alone does not install the command-only display firmware. [Version history](CHANGELOG.md)
+Start with the [matching firmware and compatibility guide](docs/send-only-firmware.md) and the [Home Assistant setup guide](docs/send-only-home-assistant.md). Pairing a stock handset alone does not install the command-only display firmware. [Version history](CHANGELOG.md)
+
+The **0.2.x** track develops firmware and a Home Assistant integration for two-way data. Its first physical milestone is a live Climate reading. [Read/write development](https://github.com/chstech1/almost-universal/tree/read-write)
 
 ![Component side of the opened SwitchBot Universal Remote, showing the battery and V06 main board](images/component-side.jpg)
 
@@ -42,9 +44,9 @@ On macOS, run `python worws_ota.py scan --normal` to find a running remote or `p
 
 Copy `custom_components/ununiversal_remote` into your Home Assistant config directory under `custom_components` and restart Home Assistant. Add **Almost Universal** under **Settings → Devices & services → Add integration**, then open **Remote Menus** in the sidebar. Use **Fixed bindings** for the matching fixed firmware profile. **Menu builder** saves, imports, exports, and previews draft layouts in Home Assistant.
 
-Home Assistant can use an existing Bluetooth adapter or active proxy. Select the profile that matches the installed DSP. This beta uses direct Bluetooth with MQTT off. [Stock handheld setup](docs/stock-handheld-ha.md)
+Home Assistant can use an existing Bluetooth adapter or active proxy. Select the profile that matches the installed DSP. This release uses direct Bluetooth with MQTT off. [Stock handheld setup](docs/stock-handheld-ha.md)
 
-When the beta is published, add this repo as a HACS custom repository of type **Integration** and select the named prerelease. The earlier Office hardware test used integration 0.1.4. [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
+Choose **v0.1.19** when installing this integration through HACS. The installation guide also covers a manual setup. [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
 
 ## Explore the project
 

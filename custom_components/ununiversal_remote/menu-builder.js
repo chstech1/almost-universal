@@ -129,7 +129,7 @@ export class MenuBuilder {
     this.handheld = handheld;
     const detail = this.host.$("#profile-detail");
     if (!handheld) {
-      detail.textContent = "Draft only · Command-only beta: handheld uploads and live readouts unavailable";
+      detail.textContent = "Draft only · Handset uploads and live readouts unavailable";
       return;
     }
     if (this.offline) {
@@ -591,7 +591,7 @@ export class MenuBuilder {
 
     const entryGroup = this.schema.entry_actions ? group("On entry") : null;
     if (entryGroup) {
-      entryGroup.append(el("p", "Draft preview and Live Test only in this beta.", { class: "muted" }));
+      entryGroup.append(el("p", "Available in Draft Preview and Live Test.", { class: "muted" }));
       const kinds = this.schema.entry_actions.map(kind => [kind, this.schema.actions[kind].label]);
       entryGroup.append(field("Page entry action", select("builder-on-entry", [["", "None"], ...kinds],
         page.on_entry?.kind || "", kind => {
@@ -994,7 +994,7 @@ export class MenuBuilder {
     const summary = el("div", undefined, { id: "flow-package", class: "builder-detail", role: "status" });
     const download = button("Export device package", () => this.exportPackage(), true);
     download.id = "flow-download";
-    packageGroup.append(summary, download, el("p", "Export for offline use. Handheld uploads and live readouts are unavailable in this beta.", { class: "muted" }));
+    packageGroup.append(summary, download, el("p", "Export for offline use. Handheld uploads and live readouts are unavailable in this release.", { class: "muted" }));
     const toolbar = el("div", undefined, { class: "flow-toolbar" });
     toolbar.append(field("Home page", home), creation);
     const moveHelp = el("p", "Drag a card by its handle or focus the handle and use the arrow keys.",

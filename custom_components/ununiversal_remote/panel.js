@@ -294,7 +294,7 @@ class AlmostUniversalPanel extends HTMLElement {
     this.$("#reload").hidden = true;
     this.$("#connection").textContent = configuration.ble_supported
       ? (configuration.ble_active ? "Stock ARM v4.8 connected" : "Stock ARM v4.8 · Handheld disconnected")
-      : configuration.ble_address ? "Previous Bluetooth configuration is inactive in this beta"
+      : configuration.ble_address ? "Previous Bluetooth configuration is inactive in this release"
       : configuration.mqtt_enabled ? `MQTT simulator · ${configuration.remote_id}` : "Home Assistant only";
   }
 
@@ -319,7 +319,7 @@ class AlmostUniversalPanel extends HTMLElement {
   }
 
   async mountHandheldDraft(configuration) {
-    await import("/ununiversal_remote/handheld-draft.js?v=0.1.19-beta.1");
+    await import("/ununiversal_remote/handheld-draft.js?v=0.1.19");
     const draft = element("almost-universal-handheld-draft");
     if (configuration) {
       draft.configureMatched(
@@ -364,7 +364,7 @@ class AlmostUniversalPanel extends HTMLElement {
     status.textContent = "Loading draft…";
     try {
       const [{ MenuBuilder }, saved] = await Promise.all([
-        import("/ununiversal_remote/menu-builder.js?v=0.1.19-beta.1"), this.call("draft_get"),
+        import("/ununiversal_remote/menu-builder.js?v=0.1.19"), this.call("draft_get"),
       ]);
       const element_ = element("almost-universal-handheld-draft");
       element_.portable = new MenuBuilder(element_, (action, data) => this.call(action, data), () => this.ha.states, saved);

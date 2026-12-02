@@ -1,4 +1,4 @@
-"""Check the beta's manual install shape and config flows against Home Assistant."""
+"""Check the send-only manual install shape and config flows against Home Assistant."""
 
 from pathlib import Path
 import shutil
@@ -19,7 +19,7 @@ from custom_components.ununiversal_remote.remote import Remote
 from custom_components.ununiversal_remote.stock import STOCK_HANDHELD_MODE, STOCK_V1_MODE
 
 
-class TestBetaInstall(unittest.IsolatedAsyncioTestCase):
+class TestSendOnlyInstall(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -35,9 +35,9 @@ class TestBetaInstall(unittest.IsolatedAsyncioTestCase):
                         ignore=shutil.ignore_patterns("__pycache__"))
         found = await loader.async_get_integration(self.hass, DOMAIN)
         version = found.version
-        self.assertEqual(str(version), "0.1.19-beta.1")
+        self.assertEqual(str(version), "0.1.19")
         self.assertGreater(version, AwesomeVersion("0.1.18"))
-        self.assertLess(version, AwesomeVersion("0.1.19"))
+        self.assertGreater(version, AwesomeVersion("0.1.19-beta.1"))
         component = await found.async_get_component()
         self.assertTrue(callable(component.async_setup_entry))
 
@@ -66,7 +66,7 @@ class TestBetaInstall(unittest.IsolatedAsyncioTestCase):
                                           "stock_manufacturer_id": "001122334455", "mqtt_enabled": False})
 
     async def test_clean_builder_start_without_transport_services(self):
-        entry = SimpleNamespace(entry_id="beta_fixture", data={"remote_id": "fixture", "ble_mode": STOCK_HANDHELD_MODE},
+        entry = SimpleNamespace(entry_id="send_only_fixture", data={"remote_id": "fixture", "ble_mode": STOCK_HANDHELD_MODE},
                                 options={})
         entry.async_create_background_task = lambda hass, coro, name: hass.async_create_background_task(coro, name)
         remote = Remote(self.hass, entry)

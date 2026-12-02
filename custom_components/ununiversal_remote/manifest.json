@@ -5,10 +5,10 @@
   "codeowners": ["@chstech1"],
   "config_flow": true,
   "dependencies": ["panel_custom"],
-  "documentation": "https://github.com/chstech1/almost-universal/blob/v0.1.19-beta.1/docs/write-only-beta-home-assistant.md",
+  "documentation": "https://github.com/chstech1/almost-universal/blob/v0.1.19/docs/send-only-home-assistant.md",
   "integration_type": "service",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/chstech1/almost-universal/issues",
   "requirements": ["bleak==3.0.2", "bleak-retry-connector==4.7.1", "paho-mqtt==2.1.0"],
-  "version": "0.1.19-beta.1"
+  "version": "0.1.19"
 }
