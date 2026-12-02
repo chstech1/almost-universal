@@ -1,58 +1,31 @@
 # Almost Universal
 
-**Making the SwitchBot Universal Remote live up to its name.**
+Almost Universal turns a SwitchBot Universal Remote (W4600000 REV V06) into a Home Assistant activity remote. The handheld renders its own menus and sends button events over Bluetooth. Home Assistant owns the action bindings and stores editable drafts.
 
-We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth. Home Assistant stores the action bindings and provides a draft editor for future editable handheld screens.
+![SwitchBot Universal Remote V06 main board and battery](images/component-side.jpg)
 
-![Component side of the opened SwitchBot Universal Remote, showing the battery and V06 main board](images/component-side.jpg)
+## Read/write development 0.2.17
 
-## Current hardware milestone
+The `read-write` branch tracks **0.2.17** for both the development Home Assistant integration and the experimental ARM and DSP firmware. The goal is to control devices from the remote and display live Home Assistant state. The first physical milestone is a fresh Climate reading on the V06 display. The firmware here is for offline development. [Firmware source and test status](firmware/read-write/README.md) · [Project status](docs/project-status.md#readwrite-firmware-development)
 
-The V06 spare runs **Almost Universal**, a custom DSP menu alongside stock v4.8 ARM Bluetooth and recovery firmware. Physical buttons controlled an office light, a fan, a blind, paired curtains, and Vizio volume and mute through Home Assistant Bluetooth with MQTT off. A follow-up build displayed the compact Activities header and the stock battery icon. [November 20 progress and remaining work](docs/progress-2026-11-20.md) · [Bench evidence](docs/first-hardware-milestone.md#current-evidence)
+The `send-only` branch tracks **0.1.19** for the firmware and Home Assistant integration. Its fixed menus run locally and send button events for Home Assistant to act on. The handset cannot read Home Assistant state. [Send-only release](https://github.com/chstech1/almost-universal/releases/tag/v0.1.19)
 
-| Activities | Room controls | Blinds | Watch TV |
-| --- | --- | --- | --- |
-| ![Activities on the physical remote](images/bench-activities.jpg) | ![Room controls on the physical remote](images/bench-room-controls.jpg) | ![Blinds with Open, Close, and Stop](images/bench-blinds.jpg) | ![Watch TV and its four soft-key captions](images/bench-watch-tv.jpg) |
+## Set up Home Assistant for development
 
-These bench photos show screen development during the session. The later Office build added separate Blinds and Curtains pages under Covers and a Fan page.
+1. On a development Home Assistant instance, install `custom_components/ununiversal_remote` under `custom_components` and restart Core. Open **Settings → Devices & services → Add integration → Almost Universal**. This package keeps the existing `ununiversal_remote` integration domain, so installing it into the same instance replaces the existing copy.
+2. For a stock-ARM bench handset with a matching DSP, configure its Bluetooth address, manufacturer ID, and profile. Home Assistant can use a connectable Bluetooth adapter or an active Bluetooth proxy. [Stock handheld setup and rollback](docs/stock-arm-ble.md)
+3. Open **Remote Menus**. Use **Fixed bindings** for the active bench profile. Use **Menu Builder** to create pages in **Page Designer**, connect them in **Flow Design**, and simulate the draft in **Preview & Test**. [Editor workflow and draft format](docs/handheld-menu-draft-v1.md#home-assistant-editor)
 
-## Try the offline tools
+## Offline checks
 
-Use Python 3.11 or newer for the OTA CLI. ZIP inspection and the uploader's unit tests use the standard library. The dependencies below enable BLE scanning and serial capture. The [DSP source builds](firmware/dsp-v48-native-menu/patches/README.md) list their own tooling and rebuild the tested menu from a local stock v4.8 package.
-
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m unittest -v test_worws_ota
-python worws_ota.py inspect /path/to/WoRWS_freq_app_V48.zip
-```
-
-On macOS, run `python worws_ota.py scan --normal` to find a running remote or `python worws_ota.py scan` to find one already in recovery mode. SwitchBot's app recovery clears previously synced devices. [SwitchBot firmware recovery](https://support.switch-bot.com/hc/en-us/articles/25438735905943-How-to-Recover-the-Firmware-of-SwitchBot-Universal-Remote)
-
-## Build menus in Home Assistant
-
-Copy `custom_components/ununiversal_remote` into your Home Assistant config directory under `custom_components` and restart Home Assistant. Add **Almost Universal** under **Settings → Devices & services → Add integration**, then open **Remote Menus** in the sidebar. Use **Fixed bindings** for the stock-ARM bench profiles. **Menu builder** saves, imports, exports, and previews draft layouts in Home Assistant. Pushing those drafts to the stock-ARM handset remains in development.
-
-Home Assistant can use an existing Bluetooth adapter or active proxy. For the stock v4.8 ARM bench setup, identify the spare and select a matching fixed profile. Bluetooth works independently of MQTT. [Stock handheld setup](docs/stock-handheld-ha.md)
-
-For testing over MQTT, configure Home Assistant’s MQTT integration and install `paho-mqtt` in a local Python environment to run the simulator.
+From this repository, use Python 3.11 or newer to inspect a local package and run OTA tests. BLE scanning and serial capture require [the runtime dependencies](requirements.txt).
 
 ```sh
-python -m pip install paho-mqtt
-python tools/simulate_remote.py mqtt.example.local living_room --username your-user
+python3 -B -m unittest test_worws_ota
+python3 -B worws_ota.py inspect /path/to/WoRWS_freq_app_V48.zip
 ```
 
-You can also add this repo as a HACS custom repository of type **Integration**. The Office hardware test used integration 0.1.4. The 0.1.6 source here was tested offline against Home Assistant Core 2026.11.2. [Setup, MQTT contract, and testing](docs/remote-design.md) · [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
-
-## Explore the project
-
-- [Almost Universal handheld design guide](docs/handheld-menu-spec.md)
-- [First Home Assistant hardware milestone and recovery checklist](docs/first-hardware-milestone.md)
-- [Teardown photos, UART findings, and the complete U6 flash map](docs/hardware-and-dumping.md)
-- [Stock image analysis, Bluetooth uploader, and custom firmware experiment](docs/firmware.md)
-- [Replacement ARM firmware, build instructions, and emulator test](firmware/v06/README.md)
-- [Home Assistant integration, menu preview, and transport](docs/remote-design.md)
-- [SHA-256 manifest for the reference downloads](docs/SHA256SUMS)
-
-The repository contains project-authored tools, notes, and bench photos. Vendor ZIPs, modified binaries, device dumps, and raw logs stay local.
+- [Home Assistant regression tests, URM1, and MQTT simulator](docs/remote-design.md)
+- [Firmware tools, compatibility, and stock recovery](docs/firmware.md) · [Stock download checksums](docs/SHA256SUMS)
+- [Hardware photos, UART, and U6 capture](docs/hardware-and-dumping.md) · [November 20 hardware evidence](docs/first-hardware-milestone.md#current-evidence)
+- [Handheld behavior and display design](docs/handheld-menu-spec.md) · [Template designs](docs/handheld-template-visual-contract.md)

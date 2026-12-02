@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from struct import unpack_from
+from time import monotonic
 
 from .ble import ActiveMenu, BleRemote
 from .menu import CONTROLS, validate_menu
@@ -16,10 +17,16 @@ STOCK_SERVICES = ("cba20d00-224d-11e6-9fb8-0002a5d5c51b", "0000fd3d-0000-1000-80
 STOCK_WRITE = "cba20002-224d-11e6-9fb8-0002a5d5c51b"
 STOCK_NOTIFY = "cba20003-224d-11e6-9fb8-0002a5d5c51b"
 VERSION_QUERY = bytes.fromhex("57 00 00 00 02")
+BENCH_STATUS_INTERVAL = 20
 A_PRESSED = bytes.fromhex("7e 00 00 00 55 52 2d 41 2d 31")
 MANUFACTURER = 2409
 V1_PREFIX = b"\x7e\x00\x00\x00UR\x01\x01"
 TV_ENTRY_PREFIX = b"\x7e\x00\x00\x00UR\x01\x02\x03\x00"
+AUTHORED_PREFIX = b"\x7e\x00\x00\x00UR\x01"
+AUTHORED_TILE_KIND, AUTHORED_BUTTON_KIND = 0x11, 0x12
+AUTHORED_TILE_PREFIX = AUTHORED_PREFIX + bytes((AUTHORED_TILE_KIND,))
+OFFICE_LIGHTS_PAGE = 7
+OFFICE_LIGHTS_TILES = {1: "switch", 2: "light", 3: "light"}
 RESERVED_CONTROLS = (5, 6, 14)
 STOCK_HARD_KEYS = tuple(
     key for index, key in enumerate(CONTROLS, 1)
@@ -28,6 +35,7 @@ STOCK_HARD_KEYS = tuple(
 # Watch TV reports remain unchanged. D, power, KATA, and wheel are local or stock.
 HANDHELD_CONTROLS = (1, 2, 3, *range(7, 14), *range(15, 20))
 HANDHELD_KEYS = tuple(CONTROLS[index - 1] for index in HANDHELD_CONTROLS)
+AUTHORED_BUTTONS = (1, 2, 3, *range(7, 12), *range(15, 20))
 COVER_KEYS = {
     "soft_1": ("open", ("open_cover", "script")),
     "soft_2": ("close", ("close_cover", "script")),
@@ -164,6 +172,26 @@ def decode_stock_page_entry(data, mode):
     return None
 
 
+def decode_authored_tile(data, mode):
+    """Accept only the Office Lights bench report from the handheld profile."""
+    if mode != STOCK_HANDHELD_MODE or len(data) != 20 or not data.startswith(AUTHORED_TILE_PREFIX):
+        return None
+    page, item, timestamp, tag = unpack_from("<BBI6s", data, 8)
+    if page == OFFICE_LIGHTS_PAGE and item in OFFICE_LIGHTS_TILES:
+        return item, timestamp, tag
+    return None
+
+
+def decode_authored_action(data, mode):
+    """Decode the stock notification envelope shared by authored gestures."""
+    if mode != STOCK_HANDHELD_MODE or len(data) != 20 or not data.startswith(AUTHORED_PREFIX):
+        return None
+    kind, page, slot, timestamp, tag = unpack_from("<BBBI6s", data, 7)
+    if page and slot and (kind == AUTHORED_TILE_KIND or kind == AUTHORED_BUTTON_KIND and slot in AUTHORED_BUTTONS):
+        return kind, page, slot, timestamp, tag
+    return None
+
+
 class StockRemote(BleRemote):
     """Connect to the selected stock device and accept its configured DSP reports."""
 
@@ -173,6 +201,9 @@ class StockRemote(BleRemote):
         super().__init__(hass, entry, address, on_event, live_text)
         self.manufacturer_id = manufacturer_id
         self.mode = mode
+        self.bench_trace = None
+        self._bench_keepalive = (None, 0)
+        self._next_bench_status = 0
 
     def _matcher(self):
         return {"address": self.address, "connectable": True}
@@ -184,7 +215,55 @@ class StockRemote(BleRemote):
             return None
         return super()._find_device()
 
+    def _bench_event(self, event, **details):
+        if self.bench_trace is not None:
+            self.bench_trace(event, details)
+
+    def set_bench_keepalive(self, activation=None, deadline=0):
+        """Schedule stock status queries for one verified activation and trial."""
+        if activation is not self._bench_keepalive[0]:
+            self._next_bench_status = monotonic()
+        self._bench_keepalive = (activation, deadline)
+        self.wake.set()
+
+    def _bench_deadline(self):
+        activation, deadline = self._bench_keepalive
+        if self.is_active(activation) and monotonic() < deadline:
+            return deadline
+        return None
+
+    def _disconnected(self, client):
+        if self.client is client:
+            self._bench_event("gatt_disconnected")
+        super()._disconnected(client)
+
+    def set_package(self, package):
+        if self.active is not None:
+            self._bench_event("package_replaced")
+        super().set_package(package)
+
+    def _bench_notification(self, data):
+        details = {"length": len(data)}
+        if data.startswith(AUTHORED_PREFIX) and len(data) >= 8:
+            details["report_type"] = data[7]
+            if data[7] in (AUTHORED_TILE_KIND, AUTHORED_BUTTON_KIND):
+                if len(data) >= 9:
+                    details["page_id"] = data[8]
+                if len(data) >= 10:
+                    details["item_id" if data[7] == AUTHORED_TILE_KIND else "control_id"] = data[9]
+                if len(data) >= 14:
+                    details["timestamp"] = unpack_from("<I", data, 10)[0]
+        self._bench_event("notification", **details)
+
     async def _session(self, client):
+        self._bench_event("gatt_connected")
+        try:
+            await self._stock_session(client)
+        finally:
+            if self.client is client:
+                self._bench_event("gatt_session_ended")
+
+    async def _stock_session(self, client):
         service = next((found for uuid in STOCK_SERVICES
                         if (found := client.services.get_service(uuid)) is not None), None)
         writer = service.get_characteristic(STOCK_WRITE) if service else None
@@ -194,6 +273,7 @@ class StockRemote(BleRemote):
         version = None
         recent = deque(maxlen=128)
         recent_entries = deque(maxlen=128)
+        recent_authored = deque(maxlen=128)
         query_sent = False
 
         def notification(characteristic, value):
@@ -201,11 +281,29 @@ class StockRemote(BleRemote):
             if self.client is not client or not client.is_connected:
                 return
             data = bytes(value)
-            if (query_sent and version is None and len(data) == 20
-                    and data[:4] == b"\x01\x00\x00\x00"):
-                version = data[5]
-                self.wake.set()
+            if self.bench_trace is not None:
+                self._bench_notification(data)
+            if query_sent and len(data) == 20 and data[:4] == b"\x01\x00\x00\x00":
+                if version is None:
+                    version = data[5]
+                    self.wake.set()
+                else:
+                    self._bench_event("stock_status_reply", version=data[5])
             elif self.active is not None:
+                if report := decode_authored_action(data, self.mode):
+                    # One timestamp is one gesture even if the focus changes during a hold.
+                    kind, page, slot, timestamp, tag = report
+                    gesture = timestamp, tag
+                    if gesture not in recent_authored:
+                        recent_authored.append(gesture)
+                        self._notification(client, data, received_at=monotonic())
+                    else:
+                        details = {"item_id" if kind == AUTHORED_TILE_KIND else "control_id": slot}
+                        self._bench_event("report_rejected", reason="duplicate_timestamp", page_id=page, **details)
+                    return
+                if data.startswith(AUTHORED_PREFIX) and len(data) >= 8 and data[7] >= AUTHORED_TILE_KIND:
+                    self._bench_event("report_rejected", reason="malformed_report")
+                    return
                 if decode_stock_page_entry(data, self.mode) is not None:
                     cache = recent_entries
                 elif decode_stock_event(data, self.mode) is not None:
@@ -229,6 +327,7 @@ class StockRemote(BleRemote):
                 await self.wake.wait()
         if self.client is not client or not client.is_connected:
             return
+        self._bench_event("stock_version", version=version)
         if version != 48:
             raise ValueError("Stock ARM version check did not report v4.8")
 
@@ -236,4 +335,21 @@ class StockRemote(BleRemote):
             self.wake.clear()
             if self.active is None and self.package is not None:
                 self.active = ActiveMenu(self.package)
-            await self.wake.wait()
+                self._bench_event("stock_activation")
+            deadline = self._bench_deadline()
+            if deadline is None:
+                await self.wake.wait()
+                continue
+            now = monotonic()
+            if (wait := min(self._next_bench_status, deadline) - now) > 0:
+                try:
+                    async with asyncio.timeout(wait):
+                        await self.wake.wait()
+                except TimeoutError:
+                    pass
+                continue
+            self._bench_event("status_keepalive")
+            if self._bench_deadline() is not None:
+                self._next_bench_status = monotonic() + BENCH_STATUS_INTERVAL
+                async with asyncio.timeout(5):
+                    await client.write_gatt_char(writer, VERSION_QUERY, response="write" in writer.properties)

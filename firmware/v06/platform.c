@@ -20,3 +20,10 @@ void *memcpy(void *destination,const void *source,size_t length)
     while (length--) *to++=*from++;
     return destination;
 }
+
+void *memset(void *destination,int value,size_t length)
+{
+    unsigned char *out=destination;
+    while (length--) *out++=(unsigned char)value;
+    return destination;
+}

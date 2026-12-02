@@ -1,0 +1,21 @@
+office_lights_bench:
+  name: Handheld authored actions
+  description: Observe, arm a supervised trial, or enable repeated use of the paired handheld’s pinned actions.
+  fields:
+    mode:
+      name: Mode
+      required: true
+      selector:
+        select:
+          options:
+            - observe
+            - status
+            - arm
+            - stop
+            - enable
+            - disable
+    manifest:
+      name: Deployment manifest
+      description: The private deployment manifest for observe or enable mode.
+      selector:
+        object:

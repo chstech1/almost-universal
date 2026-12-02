@@ -2,7 +2,7 @@
 
 This guide defines the handheld menu and button behavior for the SwitchBot W4600000 V06. Use it for the DSP display, Home Assistant configuration, and preview. The handheld has two screen modes. **Menu mode** uses a cursor to browse and select. **Device mode** routes the remote's controls to one active device. The screen identifies its mode below the title.
 
-Open the [offline handheld draft](../tools/handheld-menu-preview.html) to try both modes. The same draft is available from **Handheld draft** in supported development copies of [Home Assistant Remote Menus](remote-design.md#preview-the-approved-handheld-menu).
+Open the [offline handheld draft](../tools/handheld-menu-preview.html) to try both modes. The [Home Assistant Menu Builder](handheld-menu-draft-v1.md#home-assistant-editor) also supports authored pages, templates, and themes.
 
 ## Controls by mode
 
@@ -36,7 +36,7 @@ Device mode's D leaves the device state as it was. The TV's own Back, Home, and 
 
 **OK on Watch TV** enters TV mode locally. It sends no TV Select or power command. The next fresh press uses the TV mapping. **D** returns to Activities with **Watch TV** focused. In cursor menus, physical **Back** handles return navigation. Keep Back tiles and footer navigation tips out of the grid and display.
 
-The room, scenes, and television mappings are sample configuration. The first Climate test reads `current_temperature` with its unit. Show **No reading yet** before the first valid reading and **Last known** when a retained value is stale. This screen has no setpoint, mode, or power controls. For an unconfigured action menu, show **Set up in Home Assistant** and keep physical Back available when the screen has a parent. [Climate layout and state examples](handheld-native-polish.md#read-only-climate-for-the-first-two-way-test)
+The room, scenes, and television mappings are sample configuration. The first Climate test reads `current_temperature` with its unit. Show **No reading yet** before the first valid reading and **Last known** when a retained value is stale. This screen has no setpoint, mode, or power controls. For an unconfigured action menu, show **Set up in Home Assistant** and keep physical Back available when the screen has a parent. [Climate readout layout](handheld-combined-cut.md#3-keep-climate-read-only)
 
 ## 240 × 320 display
 
@@ -60,17 +60,9 @@ Use charcoal for a dim-room display, matte lime for the focused tile, and warm a
 
 Use a legible sans in the native renderer. Keep labels short enough for the native font and allow longer tile labels to wrap without moving the feedback line. Verify the RGB565 colors, labels, and focus indicator on the actual panel at normal and dim backlight.
 
-The [native display release baseline](handheld-native-polish.md) gives the stock-font dimensions, the read-only Climate layout, and the checks that need physical screen photos.
+The planned palette selector keeps charcoal and lime as the **Almost Universal** default and adds per-page themes and an editable library. [Handheld theme plan and ten presets](handheld-theme-plan.md)
 
-The [Activities and Watch TV visual target](handheld-native-visual-slice.md) records the approved icon, focus, panel, and caption treatment for the higher-fidelity native layout.
-
-The [combined native menu checklist](handheld-combined-cut.md) specifies the stock fonts, palette, nested layouts, read-only Climate, and approved splash for firmware integration.
-
-The [compact Activities header](handheld-combined-cut.md#compact-activities-header) brings the Office controls grid up and puts a battery icon beside the title when a verified reading is available.
-
-The [Office display and Watch TV activity guide](handheld-office-display.md) extends that header to every page. It specifies device status, Climate targets and controls, Watch TV media fallbacks, and separate navigation, volume, and Power targets.
-
-The [handheld artwork budget](handheld-asset-budget.md) compares the full approved splash, reusable icons, and menu illustrations at 64 KiB of assets and under a 1 MiB combined DSP plan.
+The [combined DSP checklist](handheld-combined-cut.md#compact-activities-header) records the stock-font reference and compact header prototype. The [template design](handheld-template-visual-contract.md) covers the newer authored Climate, Fan, TV / Video, and Music layouts.
 
 ## Firmware and Home Assistant
 

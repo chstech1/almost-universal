@@ -1,0 +1,11 @@
+Writer comparison: two hypothetical producers, identical callback plus current-table lookup and parser inputs.
+SDK contracts: write index, per-index encryption, stored-device slot, last-link bond status.
+arm module: 284 B code/constants, 0 B static writable, 4 B per word; atomic instructions=ldrex,strex; undefined=none
+arm largest compiler-reported module frame: 0 B
+Cortex-M3 publication, split-check race, draw snapshot, hidden reset and boot alias controls: PASS
+SDK-typed Cortex-M3 ingress, two queue copies, index reuse: PASS
+xtensa module: 220 B code/constants, 0 B static writable, 4 B per word; atomic instructions=s32c1i; undefined=none
+xtensa largest compiler-reported module frame: 32 B
+Xtensa de212 default boot: observed EXCCAUSE 3 at first local compare-and-swap.
+Xtensa de212 with explicitly permitted simulator-local atomics: PASS
+Retail ARM, revision 11 DSP and saved layout pins: PASS; placement 5, field 1.

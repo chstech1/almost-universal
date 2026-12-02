@@ -135,16 +135,19 @@ class BleRemote:
             self.client = None
             self.wake.set()
 
-    def _notification(self, client, payload):
+    def _notification(self, client, payload, *, received_at=None):
         if self.client is client and (activation := self.active) is not None and not self.events.full():
-            self.events.put_nowait((activation, bytes(payload)))
+            self.events.put_nowait((activation, bytes(payload), received_at))
 
     async def _dispatch_events(self):
         while True:
-            activation, payload = await self.events.get()
+            activation, payload, received_at = await self.events.get()
             try:
                 if self.is_active(activation):
-                    await self.on_event(activation, payload)
+                    if received_at is None:
+                        await self.on_event(activation, payload)
+                    else:
+                        await self.on_event(activation, payload, received_at=received_at)
             finally:
                 self.events.task_done()
 

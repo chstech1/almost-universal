@@ -2,25 +2,79 @@
 
 import asyncio
 from copy import deepcopy
+from dataclasses import asdict, replace
+from hashlib import sha256
+from hmac import digest
+import json
 from struct import pack
 from tempfile import TemporaryDirectory
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.components.media_player import MediaPlayerEntityFeature
 
-from custom_components.ununiversal_remote.menu import SAMPLE_MENU, validate_menu
+import custom_components.ununiversal_remote as integration
+from custom_components.ununiversal_remote.authored_bench import (
+    AUTHORED_BUTTON_EVENT, AUTHORED_TILE_EVENT, MAX_TRACE, AuthoredActionsPin, OfficeLightsPin, authored_actions,
+)
+from custom_components.ununiversal_remote.menu import DOMAIN, SAMPLE_MENU, validate_menu
+from custom_components.ununiversal_remote.menu_draft import _canonical, compile_summary, compose_layout
+from custom_components.ununiversal_remote.page_entry import ENTRY, PREFIX
 from custom_components.ununiversal_remote.remote import Remote
 from custom_components.ununiversal_remote.stock import (
-    A_PRESSED, HANDHELD_SAMPLE, MANUFACTURER, STOCK_HANDHELD_MODE, STOCK_MODE, STOCK_NOTIFY,
+    A_PRESSED, AUTHORED_PREFIX, AUTHORED_TILE_PREFIX, HANDHELD_SAMPLE, MANUFACTURER, STOCK_HANDHELD_MODE, STOCK_MODE, STOCK_NOTIFY,
     STOCK_SAMPLE, STOCK_SERVICES, STOCK_V1_MODE, STOCK_WRITE, V1_PREFIX, V1_SAMPLE, VERSION_QUERY, StockRemote,
-    decode_stock_event, stock_menu,
+    decode_authored_tile, decode_stock_event, stock_menu,
 )
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
 MANUFACTURER_ID = bytes.fromhex("001122334455")
 SWITCH = "switch.bench_test"
+BENCH_LIGHTS = ("light.test_closet", "light.test_work_bench")
+
+
+def office_draft():
+    return {
+        "format": "almost-universal-menu", "version": 4, "entry": 1, "next_page_id": 9,
+        "pages": {
+            "1": {"title": "Home", "layout": "tiles", "dpad": "cursor", "next_item_id": 3,
+                  "items": [{"id": 1, "label": "Lights", "link": 7}, {"id": 2, "label": "Music", "link": 8}]},
+            "7": {"title": "Office Lights", "layout": "tiles", "dpad": "cursor", "next_item_id": 4, "theme": "forest",
+                  "items": [{"id": id_, "label": label, "action": {"kind": target.split(".")[0], "target": target}}
+                            for id_, (label, target) in enumerate(zip(("Lights", "Closet", "Work Bench"),
+                                                                     (SWITCH, *BENCH_LIGHTS), strict=True), 1)]},
+            "8": {"title": "Music", "layout": "tiles", "dpad": "none", "next_item_id": 1, "items": []},
+        },
+    }
+
+
+def office_pin(saved):
+    key = bytes(range(32))
+    manifest = {"address": ADDRESS.lower(), "manufacturer_id": MANUFACTURER_ID.hex(),
+                "revision": saved["revision"], "layout_sha256": sha256(compose_layout(saved["draft"])).hexdigest()}
+    signed = {**manifest, "page_id": 7, "items": [{"id": tile["id"], "action": tile["action"]}
+                                                 for tile in saved["draft"]["pages"]["7"]["items"]]}
+    return {**manifest, "key": key.hex(), "fingerprint": digest(key, _canonical(signed), "sha256").hex()}
+
+
+def office_report(tag, item, timestamp, page=7):
+    return AUTHORED_TILE_PREFIX + pack("<BBI6s", page, item, timestamp, tag)
+
+
+def authored_pin(saved):
+    flow, _ = compile_summary(saved["draft"])
+    pin = AuthoredActionsPin(ADDRESS.lower(), MANUFACTURER_ID.hex(), saved["revision"], flow["layout_sha256"],
+                             bytes(range(32)).hex(), "")
+    return replace(pin, fingerprint=pin.sign(authored_actions(saved["draft"], flow["reachable"])))
+
+
+def authored_report(tag, kind, page, slot, timestamp):
+    return AUTHORED_PREFIX + pack("<BBBI6s", kind, page, slot, timestamp, tag)
 
 
 class StockGatt:
@@ -28,6 +82,7 @@ class StockGatt:
         self.is_connected = True
         self.version = version
         self.writes = []
+        self.write_times = []
         self.notifications = None
         self.on_disconnect = None
         self.writer = SimpleNamespace(uuid=STOCK_WRITE, properties=["write" if with_response else "write-without-response"])
@@ -46,6 +101,7 @@ class StockGatt:
     async def write_gatt_char(self, characteristic, value, *, response):
         assert characteristic is self.writer
         self.writes.append((value, response))
+        self.write_times.append(monotonic())
         self.send(A_PRESSED)
         self.send(bytes([1, 0, 0, 0, 0, self.version]) + bytes(14))
 
@@ -130,6 +186,549 @@ class TestStockRemote(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(2):
             await remote.ble.events.join()
             await remote.effects.join()
+
+    async def wait_writes(self, client, count):
+        async with asyncio.timeout(2):
+            while len(client.writes) < count:
+                await asyncio.sleep(0.005)
+
+    async def test_office_lights_bench_requires_observations_and_dispatches_each_saved_target_once(self):
+        client = StockGatt()
+        remote, _, _, switch_changes = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        saved = await remote.drafts.save(office_draft(), 0)
+        pin = office_pin(saved)
+        tag = OfficeLightsPin.parse(pin).tag
+        context = Context(user_id="test-admin")
+        observed, lights = [], []
+        self.addCleanup(remote.hass.bus.async_listen(AUTHORED_TILE_EVENT, lambda event: observed.append(event.data)))
+
+        @callback
+        def toggle(call):
+            target = call.data["entity_id"]
+            self.assertIn(target, BENCH_LIGHTS)
+            self.assertEqual(call.context.user_id, context.user_id)
+            remote.hass.states.async_set(target, "on")
+            lights.append(target)
+
+        for target in BENCH_LIGHTS:
+            remote.hass.states.async_set(target, "off")
+        remote.hass.services.async_register("light", "toggle", toggle)
+        client.send(office_report(tag, 1, 9))
+        await self.drain(remote)
+        self.assertEqual(observed, [])
+        await remote.office_lights_bench("observe", context, pin)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            await remote.office_lights_bench("arm", context)
+
+        first = office_report(tag, 1, 0x12345678)
+        self.assertEqual(first.hex(" "), "7e 00 00 00 55 52 01 11 07 01 78 56 34 12 " + tag.hex(" "))
+        for report in (first[:-1], first + b"\0", office_report(tag, 1, 8, page=8),
+                       office_report(tag, 4, 8), office_report(b"badtag", 1, 8), first, first,
+                       office_report(tag, 2, 0x12345678), office_report(tag, 2, 12), office_report(tag, 3, 13)):
+            client.send(report)
+        await self.drain(remote)
+        self.assertEqual(switch_changes + lights, [])
+        self.assertEqual([(event["item_id"], event["status"]) for event in observed],
+                         [(1, "observed"), (2, "observed"), (3, "observed")])
+        self.assertTrue(all(set(event) == {"page_id", "item_id", "timestamp", "status"} for event in observed))
+
+        # A report already received during observation must not cross the arm boundary.
+        async with remote.lock:
+            arm = asyncio.create_task(remote.office_lights_bench("arm", context))
+            await asyncio.sleep(0)
+            client.send(office_report(tag, 1, 14))
+        self.assertEqual((await arm)["mode"], "armed")
+        await self.drain(remote)
+        self.assertEqual(switch_changes + lights, [])
+
+        for item in (1, 2, 3):
+            client.send(office_report(tag, item, 20 + item))
+            client.send(office_report(tag, item, 20 + item))
+            client.send(office_report(tag, item, 30 + item))
+        await self.drain(remote)
+        self.assertEqual(switch_changes, ["on"])
+        self.assertEqual(lights, list(BENCH_LIGHTS))
+        self.assertEqual((await remote.office_lights_bench("status", context))["outcomes"],
+                         {"1": "dispatched", "2": "dispatched", "3": "dispatched"})
+        self.assertEqual(await Remote(remote.hass, remote.entry).office_lights_bench("status", context),
+                         {"mode": "inactive"})
+
+    async def test_handheld_status_reports_pending_reconnect_without_revalidating_or_writing(self):
+        first, second = StockGatt(), StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [first, second])
+        remote.hass.data[DOMAIN] = remote
+        await self.wait_active(remote, first)
+        saved = await remote.drafts.save(office_draft(), 0)
+        revision = saved["revision"]
+        pin = office_pin(saved)
+        tag = OfficeLightsPin.parse(pin).tag
+        admin = Context(user_id="test-admin")
+
+        async def status():
+            result = asyncio.get_running_loop().create_future()
+            command = {"id": 1, "type": f"{DOMAIN}/draft_get"}
+            conn = SimpleNamespace(user=SimpleNamespace(is_admin=True),
+                                   send_result=lambda _, data: result.set_result(data))
+            integration.draft_get(remote.hass, conn, command)
+            response = await asyncio.wait_for(result, 2)
+            self.assertEqual(response["revision"], revision)
+            return response["handheld"]
+
+        expected = {"paired_address": ADDRESS, "connected": True, "acknowledged_revision": None,
+                    "pinned_revision": None, "dispatch_enabled": False, "dispatch_ready": False}
+        self.assertEqual(await status(), expected)
+        await remote.office_lights_bench("enable", admin, pin)
+        self.assertEqual(await status(), {**expected, "pinned_revision": revision,
+                                          "dispatch_enabled": True, "dispatch_ready": True})
+        await first.disconnect()
+        self.assertEqual(await status(), {**expected, "connected": False, "dispatch_enabled": True})
+        await self.wait_active(remote, second)
+        self.assertEqual(await status(), {**expected, "dispatch_enabled": True})
+        self.assertIsNone(remote._office_lights.activation)
+        self.assertEqual(changes, [])
+        self.assertEqual(first.writes, [(VERSION_QUERY, True)])
+        self.assertEqual(second.writes, [(VERSION_QUERY, True)])
+        second.send(office_report(tag, 1, 20))
+        await self.drain(remote)
+        self.assertEqual(changes, ["on"])
+        self.assertEqual(await status(), {**expected, "pinned_revision": revision,
+                                          "dispatch_enabled": True, "dispatch_ready": True})
+
+    async def test_authored_entry_reports_are_inactive_on_the_stock_link(self):
+        client = StockGatt()
+        remote, _, _, _ = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        draft = office_draft()
+        draft["pages"]["7"]["on_entry"] = {"kind": "script", "target": "script.fixture_entry"}
+        saved = await remote.drafts.save(draft, 0)
+        remote.hass.states.async_set("script.fixture_entry", "off")
+        run_entry = AsyncMock()
+        remote.hass.services.async_register("script", "fixture_entry", run_entry)
+        await remote.office_lights_bench("enable", Context(user_id="test-admin"), office_pin(saved))
+
+        client.send(PREFIX + ENTRY.pack(7, 1, saved["revision"], 1))
+        await self.drain(remote)
+        run_entry.assert_not_awaited()
+        self.assertIsNone(remote.authored_status(saved["revision"])["acknowledged_revision"])
+
+    async def test_office_lights_bench_revokes_a_queued_toggle_after_a_binding_only_save(self):
+        client = StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        first = await remote.drafts.save(office_draft(), 0)
+        pin = office_pin(first)
+        context = Context(user_id="test-admin")
+        tag = OfficeLightsPin.parse(pin).tag
+        await remote.office_lights_bench("observe", context, pin)
+        for item in (1, 2, 3):
+            client.send(office_report(tag, item, item))
+        await self.drain(remote)
+        await remote.office_lights_bench("arm", context)
+        changed = deepcopy(first["draft"])
+        changed["pages"]["7"]["items"][0]["action"]["target"] = "switch.reassigned"
+        async with remote.effect_lock:
+            client.send(office_report(tag, 1, 10))
+            await remote.ble.events.join()
+            new_saved = await remote.drafts.save(changed, first["revision"])
+        await self.drain(remote)
+        self.assertEqual(changes, [])
+        self.assertEqual(compose_layout(first["draft"]), compose_layout(new_saved["draft"]))
+        status = await remote.office_lights_bench("status", context)
+        self.assertEqual((status["mode"], status["end_reason"]), ("inactive", "draft_saved"))
+        with self.assertRaisesRegex(ValueError, "revision differs"):
+            await remote.office_lights_bench("observe", context, pin)
+        with self.assertRaisesRegex(ValueError, "bindings differ"):
+            OfficeLightsPin.parse(pin).actions({"draft": new_saved["draft"], "revision": first["revision"]})
+        unsupported = deepcopy(first)
+        unsupported["draft"]["pages"]["7"]["items"][0]["action"] = {"kind": "script", "target": "script.fixture"}
+        with self.assertRaisesRegex(ValueError, "toggle bindings"):
+            OfficeLightsPin.parse(office_pin(unsupported)).actions(unsupported)
+        orphaned = deepcopy(first)
+        orphaned["draft"]["pages"]["1"]["items"].pop(0)
+        with self.assertRaisesRegex(ValueError, "layout differs"):
+            OfficeLightsPin.parse(office_pin(orphaned)).actions(orphaned)
+
+    async def test_office_lights_bench_rejects_the_wrong_pair_and_drops_the_arm_on_reconnect(self):
+        first, again = StockGatt(), StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [first, again])
+        await self.wait_active(remote, first)
+        saved = await remote.drafts.save(office_draft(), 0)
+        pin = office_pin(saved)
+        context = Context(user_id="test-admin")
+        tag = OfficeLightsPin.parse(pin).tag
+        with self.assertRaisesRegex(ValueError, "paired stock handheld"):
+            await remote.office_lights_bench("observe", context, {**pin, "manufacturer_id": "ffeeddccbbaa"})
+        await remote.office_lights_bench("observe", context, pin)
+        for item in (1, 2, 3):
+            first.send(office_report(tag, item, item))
+        await self.drain(remote)
+        await remote.office_lights_bench("arm", context)
+        async with remote.effect_lock:
+            first.send(office_report(tag, 1, 10))
+            await remote.ble.events.join()
+            await first.disconnect()
+            await self.wait_active(remote, again)
+        first.send(office_report(tag, 1, 11))
+        again.send(office_report(tag, 1, 10))
+        await self.drain(remote)
+        self.assertEqual(changes, [])
+        status = await remote.office_lights_bench("status", context)
+        self.assertEqual((status["mode"], status["end_reason"]), ("inactive", "gatt_disconnected"))
+        self.assertEqual(status["observations"], {"1": 1, "2": 1, "3": 1})
+        self.assertTrue(any(row["event"] == "activation_invalidated" for row in status["trace"]))
+        for mode in (STOCK_MODE, STOCK_V1_MODE):
+            self.assertIsNone(decode_authored_tile(office_report(tag, 1, 10), mode))
+
+    async def test_office_observation_survives_relink_but_arm_needs_fresh_current_counts(self):
+        first, second = StockGatt(), StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [first, second])
+        await self.wait_active(remote, first)
+        saved = await remote.drafts.save(office_draft(), 0)
+        pin = office_pin(saved)
+        tag = OfficeLightsPin.parse(pin).tag
+        context = Context(user_id="test-admin")
+        events = []
+        self.addCleanup(remote.hass.bus.async_listen(AUTHORED_TILE_EVENT, lambda event: events.append(event.data)))
+        await remote.office_lights_bench("observe", context, pin)
+        first.send(office_report(tag, 1, 21))
+        await self.drain(remote)
+        await first.disconnect()
+        await self.wait_active(remote, second)
+        status = await remote.office_lights_bench("status", context)
+        self.assertEqual(status["mode"], "observe")
+        self.assertTrue(status["activation_validated"])
+        self.assertEqual(status["activation_observations"], {"1": 0, "2": 0, "3": 0})
+
+        first.send(office_report(tag, 1, 99))  # A delayed callback from the original client.
+        second.send(office_report(tag, 3, 22)[:10])
+        second.send(office_report(b"badtag", 3, 23))
+        for item, stamp in ((2, 24), (3, 25)):
+            second.send(office_report(tag, item, stamp))
+        await self.drain(remote)
+        status = await remote.office_lights_bench("status", context)
+        self.assertEqual(status["observations"], {"1": 1, "2": 1, "3": 1})
+        self.assertEqual(status["activation_observations"], {"1": 0, "2": 1, "3": 1})
+        with self.assertRaisesRegex(ValueError, "current connection"):
+            await remote.office_lights_bench("arm", context)
+        self.assertEqual([(event["item_id"], event["status"]) for event in events],
+                         [(1, "observed"), (2, "observed"), (3, "observed")])
+        self.assertEqual(changes, [])
+        rows = status["trace"]
+        seen = {row["event"] for row in rows}
+        self.assertTrue({"gatt_disconnected", "activation_invalidated", "gatt_connected", "stock_version",
+                         "stock_activation", "activation_validated", "report_validated"} <= seen)
+        self.assertTrue(any(row["event"] == "notification" and row.get("length") == 10
+                            and row.get("report_type") == 0x11 and row.get("item_id") == 3 for row in rows))
+        self.assertTrue(any(row["event"] == "notification" and row.get("item_id") == 2
+                            and row.get("timestamp") == 24 for row in rows))
+        self.assertIn("tag_mismatch", {row.get("reason") for row in rows})
+        self.assertIn("malformed_report", {row.get("reason") for row in rows})
+        self.assertFalse(any(row.get("timestamp") == 99 for row in rows))
+        for secret in (SWITCH, *BENCH_LIGHTS, pin["key"], pin["fingerprint"], ADDRESS.lower()):
+            self.assertNotIn(secret, json.dumps(status))
+
+        for _ in range(MAX_TRACE + 3):
+            second.send(b"\x00")
+        finished = await remote.office_lights_bench("stop", context)
+        self.assertEqual((finished["mode"], finished["end_reason"]), ("inactive", "operator_stop"))
+        self.assertEqual(finished["observations"], {"1": 1, "2": 1, "3": 1})
+        self.assertEqual(len(finished["trace"]), MAX_TRACE)
+        self.assertGreater(finished["trace_dropped"], 0)
+        self.assertEqual(finished["last_activation_loss"], "gatt_disconnected")
+        self.assertEqual(await remote.office_lights_bench("status", context), finished)
+        self.assertEqual(changes, [])
+
+    async def test_stock_bench_status_keepalive_runs_at_cadence_only_in_observe_and_arm(self):
+        interval = 0.025
+        client = StockGatt(with_response=False)
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        saved = await remote.drafts.save(office_draft(), 0)
+        pin = office_pin(saved)
+        context = Context(user_id="test-admin")
+        tag = OfficeLightsPin.parse(pin).tag
+        await asyncio.sleep(interval * 3)
+        self.assertEqual(client.writes, [(VERSION_QUERY, False)])
+        await remote.office_lights_bench("observe", context, pin)
+        await self.wait_writes(client, 2)  # Immediate even with the real 20-second interval.
+        await remote.office_lights_bench("stop", context)
+        with patch("custom_components.ununiversal_remote.stock.BENCH_STATUS_INTERVAL", interval):
+            await remote.office_lights_bench("observe", context, pin)
+            # Unrelated wakes must not postpone the scheduled poll.
+            for _ in range(9):
+                await asyncio.sleep(interval / 3)
+                remote.ble.wake.set()
+            await self.wait_writes(client, 4)
+            self.assertGreaterEqual(client.write_times[3] - client.write_times[2], interval * .9)
+            for item in (1, 2, 3):
+                client.send(office_report(tag, item, 30 + item))
+            await self.drain(remote)
+            await remote.office_lights_bench("arm", context)
+            armed_writes = len(client.writes)
+            await self.wait_writes(client, armed_writes + 1)
+            stopped = await remote.office_lights_bench("stop", context)
+            stop_writes = len(client.writes)
+            await asyncio.sleep(interval * 3)
+            self.assertEqual(client.writes, [(VERSION_QUERY, False)] * stop_writes)
+            self.assertIn("stock_status_reply", {row["event"] for row in stopped["trace"]})
+            self.assertEqual(changes, [])
+
+    async def test_stock_bench_status_keepalive_stops_on_expiry_disconnect_and_unload(self):
+        interval = 0.04
+        first, second = StockGatt(), StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [first, second])
+        await self.wait_active(remote, first)
+        saved = await remote.drafts.save(office_draft(), 0)
+        pin = office_pin(saved)
+        context = Context(user_id="test-admin")
+        with patch("custom_components.ununiversal_remote.stock.BENCH_STATUS_INTERVAL", interval):
+            with patch("custom_components.ununiversal_remote.authored_bench.OBSERVE_SECONDS", 0.24):
+                await remote.office_lights_bench("observe", context, pin)
+                await self.wait_writes(first, 2)
+                await asyncio.sleep(.26)
+                expired_writes = len(first.writes)
+                await asyncio.sleep(interval * 2)
+                self.assertEqual(len(first.writes), expired_writes)
+                result = await remote.office_lights_bench("status", context)
+                self.assertEqual((result["mode"], result["end_reason"]), ("inactive", "expired"))
+            await remote.office_lights_bench("observe", context, pin)
+            await self.wait_writes(first, expired_writes + 1)
+            await first.disconnect()
+            await self.wait_active(remote, second)
+            await asyncio.sleep(interval * 3)
+            self.assertEqual(len(first.writes), expired_writes + 1)
+            self.assertEqual(second.writes, [(VERSION_QUERY, True)])
+            with patch("custom_components.ununiversal_remote.stock.BENCH_STATUS_INTERVAL", 20):
+                self.assertTrue((await remote.office_lights_bench("status", context))["activation_validated"])
+                await self.wait_writes(second, 2)  # Immediate on the revalidated link.
+            await remote.stop()
+            unloaded_writes = len(second.writes)
+            await asyncio.sleep(interval * 2)
+            self.assertEqual(second.writes, [(VERSION_QUERY, True)] * unloaded_writes)
+            self.assertEqual(changes, [])
+
+    async def test_office_lights_bench_service_requires_a_direct_admin_call(self):
+        client = StockGatt()
+        remote, _, _, _ = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        pin = office_pin(await remote.drafts.save(office_draft(), 0))
+        hass = remote.hass
+        hass.data[DOMAIN] = remote
+        hass.auth = SimpleNamespace(async_get_user=AsyncMock(return_value=SimpleNamespace(is_admin=False)))
+        hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
+        with patch.object(integration.websocket_api, "async_register_command"):
+            await integration.async_setup(hass, {})
+
+        async def call(context, mode="status", **data):
+            return await hass.services.async_call(DOMAIN, "office_lights_bench", {"mode": mode, **data},
+                                                  blocking=True, context=context, return_response=True)
+
+        with self.assertRaises(Unauthorized):
+            await call(Context(user_id="not-admin"), "enable", manifest=pin)
+        with self.assertRaisesRegex(HomeAssistantError, "directly"):
+            await call(Context())
+        hass.auth.async_get_user.return_value.is_admin = True
+        with self.assertRaisesRegex(HomeAssistantError, "directly"):
+            await call(Context(user_id="admin", parent_id="automation"), "enable", manifest=pin)
+        admin = Context(user_id="admin")
+        self.assertEqual(await call(admin), {"mode": "inactive"})
+        self.assertEqual((await call(admin, "enable", manifest=pin))["mode"], "enabled")
+        with self.assertRaisesRegex(HomeAssistantError, "observe or enable"):
+            await call(admin, "disable", manifest=pin)
+        self.assertEqual((await call(admin, "disable"))["end_reason"], "operator_disable")
+
+    async def test_enabled_office_repeats_and_revalidates_first_press_after_reconnect(self):
+        first, second = StockGatt(), StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [first, second])
+        await self.wait_active(remote, first)
+        saved = await remote.drafts.save(office_draft(), 0)
+        manifest = office_pin(saved)
+        tag = OfficeLightsPin.parse(manifest).tag
+        admin = Context(user_id="test-admin")
+        with self.assertRaisesRegex(ValueError, "paired stock handheld"):
+            await remote.office_lights_bench("enable", admin, {**manifest, "address": "ff:ee:dd:cc:bb:aa"})
+
+        first.send(office_report(tag, 1, 10))
+        await self.drain(remote)
+        self.assertEqual(changes, [])
+        await remote.office_lights_bench("enable", admin, manifest)
+        async with remote.effect_lock:
+            for stamp in (10, 11, 11, 12):
+                first.send(office_report(tag, 1, stamp))
+            await remote.ble.events.join()
+        await self.drain(remote)
+        self.assertEqual(changes, ["on"])
+        first.send(office_report(tag, 1, 13))
+        await self.drain(remote)
+        self.assertEqual(changes, ["on", "off"])
+
+        async with remote.effect_lock:
+            first.send(office_report(tag, 1, 14))
+            await remote.ble.events.join()
+            disconnected_at = monotonic()
+            await first.disconnect()
+            status = await remote.office_lights_bench("status", admin)
+            self.assertEqual((status["mode"], status["activation_validated"]), ("enabled", False))
+            await self.wait_active(remote, second)
+            first.send(office_report(tag, 1, 15))
+            second.send(office_report(tag, 1, 16))
+            await remote.ble.events.join()  # The first press must validate the new activation itself.
+        await self.drain(remote)
+        self.assertGreaterEqual(monotonic() - disconnected_at, 2)
+        self.assertEqual(changes, ["on", "off", "on"])
+        status = await remote.office_lights_bench("status", admin)
+        self.assertTrue(status["activation_validated"])
+        self.assertEqual(first.writes, [(VERSION_QUERY, True)])
+        self.assertEqual(second.writes, [(VERSION_QUERY, True)])
+
+        async with remote.effect_lock:
+            second.send(office_report(tag, 1, 17))
+            await remote.ble.events.join()
+            edited = deepcopy(saved["draft"])
+            edited["pages"]["7"]["items"][0]["action"]["target"] = "switch.reassigned"
+            latest = await remote.drafts.save(edited, saved["revision"])
+        await self.drain(remote)
+        self.assertEqual(compose_layout(latest["draft"]), compose_layout(saved["draft"]))
+        self.assertEqual(changes, ["on", "off", "on"])
+        self.assertEqual((await remote.office_lights_bench("status", admin))["end_reason"], "draft_saved")
+        with self.assertRaisesRegex(ValueError, "revision differs"):
+            await remote.office_lights_bench("enable", admin, manifest)
+
+    async def test_full_authored_map_observes_and_dispatches_all_23_slots(self):
+        client = StockGatt()
+        remote, _, _, changes = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        draft = office_draft()
+        pages = draft["pages"]
+        pages["1"]["items"] += [{"id": 3, "label": "Climate", "link": 5}, {"id": 4, "label": "TV", "link": 6}]
+        pages["1"]["next_item_id"] = 5
+        climate, media = "climate.fixture", "media_player.fixture"
+
+        def items(kinds, target):
+            return [{"id": id_, "label": kind.replace("_", " "), "action": {"kind": kind, "target": target}}
+                    for id_, kind in enumerate(kinds, 1)]
+
+        def controls(kinds):
+            return {key: {"label": key, "action": {"kind": kind, "target": media}} for key, kind in kinds.items()}
+
+        pages["5"] = {"title": "Climate", "layout": "tiles", "dpad": "cursor", "next_item_id": 5,
+                      "items": items(("heat_down", "heat_up", "cool_down", "cool_up"), climate)}
+        pages["6"] = {"title": "TV", "layout": "tiles", "dpad": "device", "next_item_id": 1, "items": [],
+                      "controls": controls({"soft_1": "media_on", "soft_2": "media_off", "soft_3": "media_pause",
+                                            "ok": "media_play", "mute": "mute_toggle", "volume_up": "volume_up",
+                                            "volume_down": "volume_down"})}
+        pages["8"] = {"title": "Music", "layout": "tiles", "dpad": "cursor", "next_item_id": 5,
+                      "items": items(("media_play", "media_pause", "volume_down", "volume_up"), media),
+                      "controls": controls({"soft_1": "media_previous", "soft_3": "media_next", "mute": "mute_toggle",
+                                            "volume_up": "volume_up", "volume_down": "volume_down", "ok": "media_play"})}
+        saved = await remote.drafts.save(draft, 0)
+        pin = authored_pin(saved)
+        slots = [(0x11, 5, slot) for slot in (1, 2, 3, 4)] + [(0x12, 6, slot) for slot in (1, 2, 3, 11, 15, 16, 17)]
+        slots += [(0x11, 7, slot) for slot in (1, 2, 3)] + [(0x11, 8, slot) for slot in (1, 2, 3, 4)]
+        slots += [(0x12, 8, slot) for slot in (1, 3, 15, 16, 17)]
+        self.assertEqual(set(pin.actions(saved)), set(slots))
+        changed = deepcopy(saved)
+        changed["draft"]["pages"]["8"]["controls"]["volume_up"]["action"]["target"] = "media_player.reassigned"
+        self.assertEqual(compose_layout(changed["draft"]), compose_layout(saved["draft"]))
+        with self.assertRaisesRegex(ValueError, "bindings differ"):
+            pin.actions(changed)
+
+        admin = Context(user_id="test-admin")
+        hass = remote.hass
+        calls, events = [], []
+        for event_type in (AUTHORED_BUTTON_EVENT, AUTHORED_TILE_EVENT):
+            self.addCleanup(hass.bus.async_listen(event_type, lambda event: events.append(event.data)))
+
+        @callback
+        def action(call):
+            self.assertEqual(call.context.user_id, admin.user_id)
+            self.assertEqual(call.context.parent_id, admin.id)
+            calls.append(call.service)
+            if call.domain == "climate":
+                current = hass.states.get(climate)
+                hass.states.async_set(climate, current.state, {**current.attributes, **call.data})
+
+        hass.states.async_set(climate, "heat_cool", {"supported_features": ClimateEntityFeature.TARGET_TEMPERATURE_RANGE,
+                               "target_temp_low": 65, "target_temp_high": 76, "min_temp": 50, "max_temp": 90,
+                               "target_temp_step": 1, "temperature_unit": "°F"})
+        hass.states.async_set(media, "playing", {"supported_features": sum(MediaPlayerEntityFeature),
+                                                 "volume_level": .35, "is_volume_muted": False})
+        for light in BENCH_LIGHTS:
+            hass.states.async_set(light, "on")
+        hass.services.async_register("light", "toggle", action)
+        hass.services.async_register("climate", "set_temperature", action)
+        for service in ("turn_on", "turn_off", "media_pause", "media_play", "volume_mute", "volume_up", "volume_down",
+                        "media_previous_track", "media_next_track"):
+            hass.services.async_register("media_player", service, action)
+
+        await remote.office_lights_bench("observe", admin, asdict(pin))
+        for stamp, slot in enumerate(slots, 0x12345600):
+            report = authored_report(pin.tag, *slot, stamp)
+            client.send(report)
+            client.send(report)
+        for invalid in ((0x12, 8, 11), (0x11, 1, 1), (0x12, 6, 4), (0x13, 8, 1)):
+            client.send(authored_report(pin.tag, *invalid, 99))
+        await self.drain(remote)
+        self.assertEqual(calls + changes, [])
+        self.assertEqual(len(events), 23)
+        self.assertEqual(sum("control_id" in event for event in events), 12)
+        self.assertEqual((await remote.office_lights_bench("arm", admin))["mode"], "armed")
+        for stamp, slot in enumerate(slots, 0x12345700):
+            client.send(authored_report(pin.tag, *slot, stamp))
+        await self.drain(remote)
+        result = await remote.office_lights_bench("status", admin)
+        self.assertEqual(result["mode"], "complete")
+        self.assertEqual(list(result["outcomes"].values()), ["dispatched"] * 23)
+        self.assertEqual(calls[:4], ["set_temperature"] * 4)
+        self.assertIn("media_previous_track", calls)
+        self.assertIn("media_next_track", calls)
+        self.assertEqual(changes, ["on"])
+
+        await remote.office_lights_bench("enable", admin, asdict(pin))
+        hass.states.async_set(media, "playing", {"supported_features": 0})
+        client.send(authored_report(pin.tag, 0x12, 8, 1, 300))
+        client.send(authored_report(b"badtag", 0x11, 7, 1, 301))
+        await self.drain(remote)
+        self.assertEqual((await remote.office_lights_bench("status", admin))["outcomes"], {"12:08:01": "unsupported"})
+        self.assertEqual(len(calls), 22)
+        self.assertEqual(changes, ["on"])
+
+    async def test_authored_input_select_uses_the_same_planner_on_each_press(self):
+        client = StockGatt()
+        remote, _, _, _ = await self.make_remote(STOCK_HANDHELD_MODE, [client])
+        await self.wait_active(remote, client)
+        target = "input_select.activity"
+        draft = office_draft()
+        draft["pages"]["7"]["items"][0]["action"] = {
+            "kind": "input_select", "target": target, "primary": "Music", "alternate": "Movie",
+        }
+        saved = await remote.drafts.save(draft, 0)
+        pin = authored_pin(saved)
+        hass = remote.hass
+        options = {"options": ["Music", "Movie", "Idle"]}
+        hass.states.async_set(target, "Idle", options)
+        calls = []
+
+        @callback
+        def select(call):
+            self.assertEqual(call.data["entity_id"], target)
+            calls.append(call.data["option"])
+            hass.states.async_set(target, calls[-1], options)
+
+        hass.services.async_register("input_select", "select_option", select)
+        admin = Context(user_id="test-admin")
+        await remote.office_lights_bench("enable", admin, asdict(pin))
+        for stamp in (10, 10, 11):
+            client.send(office_report(pin.tag, 1, stamp))
+            await self.drain(remote)
+        self.assertEqual(calls, ["Music", "Movie"])
+        hass.states.async_set(target, "Movie", {"options": ["Movie", "Idle"]})
+        client.send(office_report(pin.tag, 1, 12))
+        await self.drain(remote)
+        self.assertEqual(calls, ["Music", "Movie"])
+        status = await remote.office_lights_bench("status", admin)
+        self.assertEqual(status["outcomes"], {"11:07:01": "unsupported"})
 
     async def test_marker_calls_native_switch_once_and_reconnect_does_not_replay(self):
         first = StockGatt(with_response=False)

@@ -1,6 +1,6 @@
 # Handheld artwork and storage budget
 
-The 240 × 320 design can preserve the approved Almost Universal splash composition, add a consistent icon family, and carry three small menu illustrations in **21.2 KiB of packed assets**. The larger profile uses RGB565 for the menu illustrations and reserves room for code and future artwork. Both are offline budgets for a future verified asset location. [Approved screen layouts](handheld-native-visual-slice.md) · [Stock flash evidence](hardware-and-dumping.md)
+The 240 × 320 design can preserve the approved Almost Universal splash composition, add a consistent icon family, and carry three small menu illustrations in **21.2 KiB of packed assets**. The larger profile uses RGB565 for the menu illustrations and reserves room for code and future artwork. Both are offline budgets for a future verified asset location. [Handheld screen layouts](handheld-menu-spec.md#240--320-display) · [Stock flash evidence](hardware-and-dumping.md)
 
 ![Four-color version of the approved splash at 240 × 320](../images/handheld-splash-240-four-color.png)
 
@@ -8,7 +8,7 @@ The 240 × 320 design can preserve the approved Almost Universal splash composit
 
 - **Splash.** The approved 1,086 × 1,448 PNG is 1,216,612 bytes and matches the original splash encoder's source hash `56a3ac0cab4766aab930a9fc55076a736645a099ea97fea8ca979537a339a2a7`. Its aspect ratio is already 3:4. The [four-color 240 × 320 source](../images/handheld-splash-240-four-color.png) retains the approved mark, wordmark, and placement. It assigns palette entries to navy `#0A152A`, warm white `#FAF7F2`, cyan `#50DCFE`, and edge gray `#848890`. Three or four colors use the same 2 bits per pixel. Use the fourth entry to smooth the edges. [Original native splash evidence](../firmware/dsp-v48-native-menu/SPLASH.md#artwork-and-memory)
 - **Icon family.** Reuse the approved TV, sliders, layers, lightbulb, thermometer, blinds, clapperboard, and sunset marks. Start at 16 × 16 for browse tiles and use a 24 × 24 TV mark in the Watch TV panel. Budget idle and focus mattes for each browse mark. Stack the text and icon within the existing tiles so focus and padding stay consistent.
-- **Menu illustrations.** Reserve one 192 × 40 image for a Watch TV strip and two 160 × 64 images for the Movie night and Evening scenes. The Watch TV strip can sit below the device hint, at y 210–249. Scenes can share one image position at y 178–241, drawing the one for the focused scene. These are proposed art slots. Start from the approved marks and palette. Keep the Activities grid, scene labels, TV footer, and input behavior consistent with the approved design. [Placement reference](handheld-native-visual-slice.md)
+- **Menu illustrations.** Reserve one 192 × 40 image for a Watch TV strip and two 160 × 64 images for the Movie night and Evening scenes. The Watch TV strip can sit below the device hint, at y 210–249. Scenes can share one image position at y 178–241, drawing the one for the focused scene. These are proposed art slots. Start from the approved marks and palette. Keep the Activities grid, scene labels, TV footer, and input behavior consistent with the approved design.
 
 ## Compact splash packing
 
@@ -38,7 +38,7 @@ The figures are unpacked image bytes with each image's palette and 12-byte descr
 
 - **64 KiB assets.** The proposed set leaves **43,840 B (42.8 KiB)** for packing, metadata, or alternate images. Budget code separately.
 - **1 MiB combined.** Treat this as DSP application plus custom assets. Reserve **512 KiB** for the DSP application and its growth. With RGB565 menu illustrations and the compact splash, the total is **588,032 B (574.25 KiB)**, leaving **460,544 B (449.75 KiB)**. A full RGB565 splash alone takes 153,612 B if its extra tonal detail is needed. The stock v4.8 `RES.bin` alone is 4,955,264 B. The full restore package has its own sizing. [Firmware members](firmware.md)
-- **Verified bench limit.** The current color candidate is 458,540 B with 212 B free before the existing `0x70000` boundary. Either asset profile needs a separately verified storage and read path. Account for its flash range, ownership, packaging, and recovery before placing assets there. [Measured DSP budget](handheld-native-visual-slice.md#offline-screen-builds)
+- **Verified bench limit.** The November 20 color candidate was 458,540 B with 212 B free before the existing `0x70000` boundary. Either asset profile needs a separately verified storage and read path. Account for its flash range, ownership, packaging, and recovery before placing assets there. [Combined DSP build and storage budget](handheld-combined-cut.md#offline-build-result)
 
 ## Decoder and RAM tradeoffs
 

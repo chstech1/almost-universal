@@ -1,6 +1,7 @@
 """Exercise draft storage, validation, and preview with isolated Home Assistant state."""
 
 import asyncio
+from base64 import b64decode
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -10,15 +11,20 @@ from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.components.cover import CoverEntityFeature
+from homeassistant.components.fan import FanEntityFeature
+from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.storage import Store
 
 import custom_components.ununiversal_remote as integration
 from custom_components.ununiversal_remote.menu import DOMAIN, SAMPLE_MENU
 from custom_components.ununiversal_remote.menu_draft import (
-    DEFAULT_DRAFT, MAX_LAYOUT, DraftStore, compose_layout, plan_action, preview_draft, validate_draft,
+    BUILTIN_THEMES, DEFAULT_DRAFT, MAX_LAYOUT, DraftStore, compile_summary, compose_layout, plan_action,
+    preview_draft, validate_draft,
 )
 from custom_components.ununiversal_remote.stock import HANDHELD_SAMPLE, STOCK_HANDHELD_MODE
 
@@ -31,7 +37,118 @@ def field(kind, target, label):
     return {"kind": kind, "target": target, "label": label}
 
 
+def item_draft():
+    draft = deepcopy(DEFAULT_DRAFT)
+    draft["version"] = 2
+    for page in draft["pages"].values():
+        page.update(dpad="device" if page.pop("mode") == "device" else "none",
+                    layout="tiles", items=[], next_item_id=1)
+    return draft
+
+
 class DraftValidation(unittest.TestCase):
+    def test_themes_compile_only_referenced_palettes_and_leave_legacy_bytes_exact(self):
+        draft = item_draft()
+        draft["version"] = 3
+        draft["pages"]["5"] = {"title": "Unreachable", "layout": "tiles", "dpad": "none",
+                               "items": [], "next_item_id": 1}
+        draft["next_page_id"] = 6
+        original = compose_layout(validate_draft(draft))
+        draft["version"] = 4
+        draft["themes"] = {
+            "custom-1": deepcopy(BUILTIN_THEMES["forest"]),
+            "custom-2": deepcopy(BUILTIN_THEMES["paper"]),
+        }
+        draft["pages"]["5"]["theme"] = "custom-2"
+        summary, layout = compile_summary(validate_draft(draft))
+        self.assertEqual(summary["layout_version"], 3)
+        self.assertEqual(layout, original)
+        draft["pages"]["2"]["theme"] = draft["pages"]["3"]["theme"] = "glacier"
+        draft["default_theme"] = "custom-1"
+        draft["themes"]["custom-1"]["colors"]["focus"] = "#A0D689"
+        canonical = validate_draft(draft)
+        self.assertEqual(validate_draft(json.loads(json.dumps(canonical))), canonical)
+        exported = compose_layout(canonical)
+        package = json.loads(exported)
+        self.assertEqual(package["version"], 4)
+        self.assertEqual(package["entry"], 1)
+        self.assertEqual(set(package["pages"]), {"1", "2", "3", "4"})
+        self.assertNotIn("theme", package["pages"]["1"])
+        self.assertEqual(package["pages"]["2"]["theme"], "glacier")
+        self.assertEqual(package["pages"]["3"]["theme"], "glacier")
+        self.assertEqual(package["default_theme"], "custom-1")
+        self.assertEqual(package["themes"], {
+            "glacier": BUILTIN_THEMES["glacier"]["colors"], "custom-1": BUILTIN_THEMES["forest"]["colors"],
+        })
+        draft["themes"]["custom-1"]["name"] = "New name"
+        self.assertEqual(compose_layout(validate_draft(draft)), exported)
+        draft["themes"]["custom-1"]["colors"]["line"] = "#405040"
+        self.assertNotEqual(compose_layout(validate_draft(draft)), exported)
+
+    def test_unknown_themes_and_unreadable_or_invalid_palettes_are_rejected(self):
+        draft = item_draft()
+        draft["version"] = 4
+        draft["themes"] = {f"custom-{i}": deepcopy(theme)
+                           for i, theme in enumerate(BUILTIN_THEMES.values(), 1)}
+        self.assertEqual(len(validate_draft(draft)["themes"]), 10)
+        draft["pages"]["1"]["theme"] = ["glacier"]
+        with self.assertRaisesRegex(ValueError, "unknown theme"):
+            validate_draft(draft)
+        draft["pages"]["1"]["theme"] = "custom-1"
+        palette = draft["themes"]["custom-1"]["colors"]
+        for color, error in (("red", "opaque hex"), ("#121716", "contrast")):
+            palette["text"] = color
+            with self.assertRaisesRegex(ValueError, error):
+                validate_draft(draft)
+
+    def test_flow_positions_are_optional_and_bounded_to_existing_pages(self):
+        draft = deepcopy(DEFAULT_DRAFT)
+        original = validate_draft(draft)
+        self.assertEqual(validate_draft({**draft, "flow_positions": {}}), original)
+        draft["flow_positions"] = {"1": {"x": 0, "y": 4096}, "3": {"x": 91, "y": 420}}
+        self.assertEqual(validate_draft(draft)["flow_positions"], draft["flow_positions"])
+        self.assertEqual(compose_layout(validate_draft(draft)), compose_layout(original))
+        for positions in (
+            None, [], {"8": {"x": 0, "y": 0}}, {"1": {"x": 0}}, {"1": {"x": -1, "y": 0}},
+            {"1": {"x": 0, "y": 4097}}, {"1": {"x": 0.5, "y": 0}},
+            {"1": {"x": False, "y": 0}}, {"1": {"x": 0, "y": "0"}},
+            {"1": {"x": 0, "y": 0, "zoom": 1}},
+        ):
+            with self.subTest(positions=positions), self.assertRaises(ValueError):
+                validate_draft({**draft, "flow_positions": positions})
+
+    def test_v3_icons_project_stable_ids_and_keep_legacy_packages_exact(self):
+        self.assertEqual(sha256(compose_layout(validate_draft(DEFAULT_DRAFT))).hexdigest(),
+                         "6007b13e1f4855edf3af552edef6fd4825378e05e6fd873609b3bfe7f4f4b4ff")
+        candidate = item_draft()
+        self.assertEqual(sha256(compose_layout(validate_draft(candidate))).hexdigest(),
+                         "a67bb879114f3b087f0942833b0b19ddce1eb71dfbb531e6a57e13227dab3098")
+        page = candidate["pages"]["1"]
+        page.update(icon="house", presentation="climate", dpad="cursor", next_item_id=2,
+                    items=[{"id": 1, "label": "Adjust", "icon": "future-icon", **action("heat_up", "climate.fixture")}])
+        page["controls"]["soft_1"]["icon"] = "tv"
+        page["fields"] = {"1": {**field("room_temperature", "climate.fixture", "Room"), "icon": "thermometer"}}
+        with self.assertRaises(ValueError):
+            validate_draft(candidate)
+        candidate["version"] = 3
+        canonical = validate_draft(candidate)
+        layout = compose_layout(canonical)
+        home = json.loads(layout)["pages"]["1"]
+        self.assertEqual((home["icon"], home["presentation"]), ("house", "climate"))
+        self.assertEqual(home["items"][0], {"id": 1, "label": "Adjust", "icon": "future-icon", "action": True})
+        self.assertEqual(home["fields"]["1"]["icon"], "thermometer")
+        self.assertEqual(home["controls"]["soft_1"]["icon"], "tv")
+        self.assertNotIn(b"climate.fixture", layout)
+        self.assertNotIn(b"paths", layout)
+        for icon in ("https://example.test/x.svg", "<svg>", "Too-long-" * 5, 12):
+            page["icon"] = icon
+            with self.assertRaisesRegex(ValueError, "icon ID"):
+                validate_draft(candidate)
+        page["icon"] = "house"
+        page["presentation"] = "legacy"
+        with self.assertRaisesRegex(ValueError, "unknown template"):
+            validate_draft(candidate)
+
     def test_canonical_projection_contains_no_binding_and_keeps_layout_digest(self):
         raw = deepcopy(DEFAULT_DRAFT)
         raw["pages"]["2"]["controls"]["soft_1"] = action("script", "script.tv_power", "Power")
@@ -58,7 +175,7 @@ class DraftValidation(unittest.TestCase):
                 validate_draft({**DEFAULT_DRAFT, **updates})
         for bad in (
             {"title": "é" * 13}, {"title": "bad\nname"}, {"title": "bad\u202Ename"},
-            {"controls": {"soft_1": {"label": "Missing", "link": 99}}},
+            {"controls": {"soft_1": {"label": "Invalid", "link": 256}}},
             {"controls": {"soft_1": {"label": "Multiple", "link": 2, "back": True}}},
             {"controls": {"left": {"link": 2}}}, {"controls": {"soft_5": {"label": "Invalid"}}},
             {"controls": {"soft_1": action("automation", "script.wrong", "Power")}},
@@ -81,9 +198,31 @@ class DraftValidation(unittest.TestCase):
                             for key in integration.DEVICE_KEYS}
         page["fields"] = {str(i): field("room_temperature", "climate.home", "a" * 16) for i in range(1, 5)}
         raw = {**DEFAULT_DRAFT, "entry": 1, "next_page_id": 17,
-               "pages": {str(i): page for i in range(1, 17)}}
+               "pages": {str(i): {**page, "controls": {**page["controls"], "soft_1": {
+                   "label": "Next", "link": i % 16 + 1,
+               }}} for i in range(1, 17)}}
         with self.assertRaisesRegex(ValueError, "8 KiB"):
-            validate_draft(raw)
+            compose_layout(validate_draft(raw))
+
+    def test_v2_requires_stable_bounded_items_and_one_behavior(self):
+        draft = item_draft()
+        home = draft["pages"]["1"]
+        home.update(dpad="cursor", next_item_id=9)
+        home["items"] = [{"id": 8, "label": "TV", "link": 2}, {"id": 4, "label": "Back", "back": True}]
+        self.assertEqual([item["id"] for item in validate_draft(draft)["pages"]["1"]["items"]], [8, 4])
+        for invalid in (
+            {"next_item_id": 8}, {"dpad": "menu"}, {"layout": "grid"},
+            {"items": [*home["items"], home["items"][0]]},
+            {"items": [{"id": True, "label": "TV"}]},
+            {"items": [{"id": 1, "label": "TV", "link": 2, "back": True}]},
+            {"items": [{"id": 1, "label": "é" * 9}]},
+            {"items": [{"id": i, "label": "Tile"} for i in range(1, 10)], "next_item_id": 10},
+            {"controls": {"wheel": action("script", "script.fixture")}},
+        ):
+            candidate = deepcopy(draft)
+            candidate["pages"]["1"].update(invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_draft(candidate)
 
     def test_model_keeps_old_activation_on_partial_or_corrupt_transfer(self):
         # A host-side model of the receiver boundary. No production sync handler exists.
@@ -150,13 +289,576 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(integration.async_unload_entry, self.hass, self.entry)
         self.remote = self.entry.runtime_data
 
-    async def ws(self, command, user=True, **payload):
+    async def ws(self, command, user=True, subscriptions=None, **payload):
         result = asyncio.get_running_loop().create_future()
         conn = SimpleNamespace(user=SimpleNamespace(is_admin=user),
+                               subscriptions=subscriptions if subscriptions is not None else {},
+                               context=lambda _: Context(user_id="fixture-admin"),
                                send_result=lambda _, data: result.set_result(data),
                                send_error=lambda _, code, reason: result.set_result({"error": code, "message": reason}))
-        getattr(integration, command)(self.hass, conn, {"id": 1, **payload})
-        return await asyncio.wait_for(result, 1)
+        handler = getattr(integration, command)
+        message = {"id": 1, "type": f"{DOMAIN}/{command}", **payload}
+        handler(self.hass, conn, handler._ws_schema(message) if handler._ws_schema else message)
+        return await asyncio.wait_for(result, 7)
+
+    async def test_flow_positions_reload_without_affecting_routes_or_older_saved_menu(self):
+        draft = item_draft()
+        draft["pages"]["2"]["controls"]["soft_3"] = {"label": "Return", "link": draft["entry"]}
+        original = await self.ws("draft_compile", draft=draft, export=True)
+        draft["flow_positions"] = {"1": {"x": 600, "y": 28}, "2": {"x": 95, "y": 485}}
+        with_positions = await self.ws("draft_compile", draft=draft, export=True)
+        self.assertEqual(with_positions, original)
+        draft["pages"]["1"]["title"] = "Office"
+        saved = await self.ws("draft_save", draft=draft, revision=0)
+        reloaded = await DraftStore(self.hass, self.entry.entry_id).load()
+        self.assertEqual(reloaded, saved)
+        self.assertEqual(reloaded["draft"]["flow_positions"], draft["flow_positions"])
+        stored = await self.remote.drafts._store.async_load()
+        self.assertNotIn("flow_positions", stored["draft"])
+        self.assertEqual(stored["flow_positions"], draft["flow_positions"])
+        renamed = await self.ws("draft_compile", draft=reloaded["draft"], export=True)
+        self.assertEqual(renamed["routes"], original["routes"])
+        self.assertNotEqual(renamed["layout_sha256"], original["layout_sha256"])
+        package = json.loads(b64decode(renamed["package"]))
+        self.assertEqual(package["entry"], 1)
+        self.assertEqual(package["pages"]["1"]["title"], "Office")
+        self.assertEqual(package["pages"]["2"]["controls"]["soft_3"]["link"], 1)
+        self.assertEqual(await self.remote.store.async_load(), self.base)
+
+    async def test_theme_storage_keeps_a_legacy_readable_menu(self):
+        draft = item_draft()
+        draft["version"] = 4
+        draft["pages"]["1"]["theme"] = "paper"
+        draft["themes"] = {"custom-1": deepcopy(BUILTIN_THEMES["deep-ocean"])}
+        draft["default_theme"] = "custom-1"
+        draft["flow_positions"] = {"1": {"x": 28, "y": 42}}
+        saved = await self.ws("draft_save", draft=draft, revision=0)
+        reloaded = await DraftStore(self.hass, self.entry.entry_id).load()
+        self.assertEqual(reloaded, saved)
+        self.assertEqual(saved["draft"], validate_draft(draft))
+        stored = await self.remote.drafts._store.async_load()
+        self.assertEqual(stored["draft"]["version"], 3)
+        self.assertNotIn("theme", stored["draft"]["pages"]["1"])
+        self.assertNotIn("default_theme", stored["draft"])
+        self.assertNotIn("themes", stored["draft"])
+        self.assertEqual(stored["theme_settings"]["pages"], {"1": "paper"})
+        self.assertEqual(stored["draft"], validate_draft(stored["draft"]))
+        self.assertEqual(await self.remote.store.async_load(), self.base)
+
+    async def test_flow_projects_cycles_reachable_pages_and_blocks_unresolved_routes(self):
+        draft = deepcopy(DEFAULT_DRAFT)
+        draft["pages"]["2"]["controls"]["soft_1"] = {"label": "Home", "link": 1}
+        draft["pages"].update({
+            "5": {"title": "Private orphan", "mode": "menu", "controls": {
+                "soft_1": {"label": "Cycle", "link": 6},
+                "soft_2": {"label": "Broken", "link": 99},
+                "soft_3": action("script", "script.private_orphan", "Orphan action"),
+            }, "on_entry": {"kind": "script", "target": "script.private_orphan"}},
+            "6": {"title": "Unfinished", "mode": "menu", "controls": {
+                "soft_1": {"label": "Cycle", "link": 5}, "soft_2": {"label": "Later", "link": None},
+            }},
+        })
+        draft["next_page_id"] = 7
+        baseline = await self.ws("draft_compile", draft=draft, export=True)
+        self.assertEqual(baseline["reachable"], [1, 2, 3, 4])
+        self.assertEqual(baseline["omitted"], [5, 6])
+        self.assertEqual({route["status"] for route in baseline["routes"]}, {"linked", "broken", "unassigned"})
+        self.assertFalse(any(route["button"] == "soft_4" for route in baseline["routes"]))
+        device = b64decode(baseline["package"], validate=True)
+        self.assertEqual(len(device), baseline["bytes"])
+        self.assertEqual(sha256(device).hexdigest(), baseline["layout_sha256"])
+        self.assertEqual(list(json.loads(device)["pages"]), ["1", "2", "3", "4"])
+        self.assertNotIn(b"Orphan", device)
+        self.assertNotIn(b"private_orphan", device)
+        imported = await self.ws("draft_validate", draft=json.loads(json.dumps(draft)))
+        await self.ws("draft_save", draft=imported["draft"], revision=0)
+        saved = await self.ws("draft_get")
+        self.assertEqual(saved["draft"], imported["draft"])
+        self.assertEqual(saved["revision"], 1)
+        self.assertIsNone((await self.ws("draft_preview", draft=draft, page_id=6, button_id="soft_2"))["entry_action"])
+
+        draft["entry"] = 5
+        blocked = await self.ws("draft_compile", draft=draft, export=True)
+        self.assertEqual(blocked["reachable"], [5, 6])
+        self.assertEqual(blocked["omitted"], [1, 2, 3, 4])
+        self.assertIsNone(blocked["bytes"])
+        self.assertNotIn("package", blocked)
+        self.assertIn("unresolved", blocked["blocked_reason"])
+        await self.ws("draft_save", draft=draft, revision=1)
+        del draft["pages"]["5"]["controls"]["soft_2"]
+        draft["pages"]["6"]["controls"]["soft_2"]["link"] = 6
+        ready = await self.ws("draft_compile", draft=draft, export=True)
+        self.assertEqual(set(json.loads(b64decode(ready["package"]))["pages"]), {"5", "6"})
+        self.assertEqual(ready["sync"], "unavailable")
+        self.assertEqual(self.remote.revision, 7)
+
+    async def test_v2_route_export_excludes_inactive_routes_and_orphan_cycle(self):
+        draft = item_draft()
+        home = draft["pages"]["1"]
+        home.update(dpad="cursor", layout="list", next_item_id=4, items=[
+            {"id": 2, "label": "Alternate TV", "link": 2},
+            {"id": 1, "label": "Fan", **action("fan", "fan.fixture")},
+            {"id": 3, "label": "Back", "back": True},
+        ])
+        home["controls"] = {"ok": {"link": None}, "left": {"link": 3},
+                            "home": {"link": 4}, "volume_up": action("volume_up", "media_player.sound")}
+        draft["pages"]["2"]["controls"]["soft_1"] = {"label": "Forward", "link": 1}
+        draft["pages"]["3"]["controls"]["soft_1"] = {"label": "Cycle", "link": 5}
+        draft["pages"]["5"] = {**draft["pages"]["3"], "title": "Orphan",
+                               "controls": {"soft_1": {"label": "Cycle", "link": 3}}}
+        draft["next_page_id"] = 6
+        result = await self.ws("draft_compile", draft=draft, export=True)
+        self.assertEqual((result["layout_version"], result["reachable"], result["omitted"], result["sync"]),
+                         (2, [1, 2, 4], [3, 5], "unavailable"))
+        self.assertTrue(any(route.get("item") == 2 and route["active"] and route["status"] == "linked"
+                            for route in result["routes"]))
+        self.assertTrue(any(route.get("button") == "ok" and not route["active"] and route["status"] == "unassigned"
+                            for route in result["routes"]))
+        exported = b64decode(result["package"], validate=True)
+        self.assertEqual(sha256(exported).hexdigest(), result["layout_sha256"])
+        self.assertNotIn(b"fan.fixture", exported)
+        self.assertNotIn(b"media_player.sound", exported)
+        self.assertNotIn(b"next_item_id", exported)
+        pages = json.loads(exported)["pages"]
+        self.assertEqual(list(pages), ["1", "2", "4"])
+        self.assertEqual(pages["1"]["items"], [
+            {"id": 2, "label": "Alternate TV", "link": 2},
+            {"id": 1, "label": "Fan", "action": True},
+            {"id": 3, "label": "Back", "back": True},
+        ])
+        self.assertEqual(pages["1"]["controls"], {"home": {"link": 4}, "volume_up": {"action": True}})
+        saved = await self.ws("draft_save", draft=draft, revision=0)
+        self.assertEqual((await self.ws("draft_get"))["draft"], saved["draft"])
+        self.assertEqual(await self.remote.store.async_load(), self.base)
+        home["dpad"] = "device"
+        blocked = await self.ws("draft_compile", draft=draft, export=True)
+        self.assertEqual(blocked["reachable"], [1, 3, 4, 5])
+        self.assertIn("unresolved", blocked["blocked_reason"])
+        home["controls"]["ok"]["link"] = 2
+        switched = await self.ws("draft_compile", draft=draft, export=True)
+        projected = json.loads(b64decode(switched["package"]))["pages"]["1"]
+        self.assertEqual(projected["items"][0], {"id": 2, "label": "Alternate TV"})
+
+    async def test_cursor_item_and_device_ok_are_exclusive_in_preview_and_armed_test(self):
+        draft = item_draft()
+        home = draft["pages"]["1"]
+        home.update(dpad="cursor", next_item_id=4, items=[
+            {"id": 1, "label": "TV", "link": 2},
+            {"id": 2, "label": "Switch", **action("switch", "switch.fixture")},
+            {"id": 3, "label": "Back", "back": True},
+        ])
+        home["controls"]["ok"] = action("remote_select", "remote.fixture")
+        home["controls"]["back"] = action("remote_menu", "remote.fixture")
+        draft["pages"]["2"]["on_entry"] = {"kind": "script", "target": "script.fixture"}
+        self.hass.states.async_set("switch.fixture", "on")
+        self.hass.states.async_set("remote.fixture", "on")
+        self.hass.states.async_set("script.fixture", "off")
+        calls = []
+
+        async def capture(call):
+            calls.append((call.domain, call.service, dict(call.data)))
+
+        self.hass.services.async_register("switch", "toggle", capture)
+        self.hass.services.async_register("remote", "send_command", capture)
+        subscriptions = {}
+        token = (await self.ws("draft_test_mode", subscriptions=subscriptions, armed=True))["token"]
+
+        async def preview(**gesture):
+            return await self.ws("draft_preview", draft=draft, page_id=1, **gesture)
+
+        async def press(press_id, **gesture):
+            return await self.ws("draft_test_press", subscriptions=subscriptions, draft=draft, page_id=1,
+                                 press_id=press_id, token=token, **gesture)
+
+        route = await preview(item_id=1)
+        self.assertEqual((route["link"], route["entry_action"]["target"]), (2, "script.fixture"))
+        self.assertEqual((await preview(item_id=2))["action"]["service"], "switch.toggle")
+        self.assertTrue((await preview(item_id=3))["back"])
+        self.assertIsNone((await preview(button_id="ok"))["action"])
+        self.assertFalse((await preview(button_id="back"))["back"])
+        self.assertEqual((await preview(button_id="back"))["action"]["data"], {"command": ["menu"]})
+        rejected = ({"button_id": "ok"}, {"item_id": 1}, {"item_id": 99}, {"item_id": True}, {"item_id": 3})
+        for press_id, gesture in enumerate(rejected, 1):
+            self.assertEqual((await press(press_id, **gesture))["error"], "invalid_draft")
+        self.assertEqual(calls, [])
+        self.assertEqual((await press(6, item_id=2))["status"], "pending")
+        self.assertEqual((await press(6, item_id=2))["status"], "busy")
+        home["dpad"] = "device"
+        self.assertEqual((await press(7, item_id=2))["error"], "invalid_draft")
+        self.assertEqual((await press(8, button_id="ok"))["status"], "success")
+        self.assertEqual(calls, [
+            ("switch", "toggle", {"entity_id": "switch.fixture"}),
+            ("remote", "send_command", {"entity_id": "remote.fixture", "command": ["select"]}),
+        ])
+
+    async def test_readout_preview_is_independent_of_incomplete_edits(self):
+        self.hass.states.async_set("fan.fixture", "on", {"percentage": 35})
+        fields = {"1": {"kind": "fan_speed", "target": "fan.fixture"}}
+        result = await self.ws("draft_preview", readouts=fields)
+        self.assertEqual(result, {"fields": {"1": "35%"}})
+        for payload in ({"readouts": fields, "item_id": 1},
+                        {"readouts": {"9": fields["1"]}}, {"readouts": {"1": {"kind": "fan_speed", "target": "script.wrong"}}}):
+            self.assertEqual((await self.ws("draft_preview", **payload))["error"], "invalid_draft")
+        with self.assertRaises(Unauthorized):
+            await self.ws("draft_preview", user=False, readouts=fields)
+
+    async def test_visual_templates_choose_supported_controls_and_independent_roles(self):
+        entities = {
+            "climate.ranged": ("heat_cool", {"supported_features": ClimateEntityFeature.TARGET_TEMPERATURE_RANGE,
+                                            "hvac_modes": ["off", "heat_cool"]}),
+            "climate.heat": ("heat", {"supported_features": ClimateEntityFeature.TARGET_TEMPERATURE,
+                                      "hvac_modes": ["off", "heat"]}),
+            "fan.fixture": ("on", {"supported_features": FanEntityFeature.SET_SPEED | FanEntityFeature.TURN_OFF}),
+            "fan.basic": ("off", {"supported_features": FanEntityFeature.TURN_ON | FanEntityFeature.TURN_OFF}),
+            "media_player.display": ("on", {"supported_features": MediaPlayerEntityFeature.TURN_ON, "device_class": "tv"}),
+            "media_player.avr": ("on", {"supported_features": MediaPlayerEntityFeature.VOLUME_STEP}),
+            "media_player.player": ("idle", {"supported_features": MediaPlayerEntityFeature.PLAY}),
+            "media_player.skip_only": ("idle", {"supported_features": MediaPlayerEntityFeature.NEXT_TRACK}),
+            "remote.fixture": ("on", {}),
+        }
+        for entity, (state, attrs) in entities.items():
+            self.hass.states.async_set(entity, state, attrs)
+        schema = (await self.ws("draft_get"))["schema"]
+        icons = {icon["id"] for icon in schema["icons"]}
+        self.assertEqual(len(icons), 52)
+        for template, roles, dpad, kinds in (
+            ("climate", {"climate": "climate.ranged"}, "cursor", ["heat_down", "heat_up", "cool_down", "cool_up"]),
+            ("climate", {"climate": "climate.heat"}, "cursor", ["heat_down", "heat_up"]),
+            ("fan", {"fan": "fan.fixture"}, "cursor", ["fan_off", "fan_speed_down", "fan_speed_up"]),
+            ("fan", {"fan": "fan.basic"}, "cursor", ["fan"]),
+            ("music", {"player": "media_player.player", "volume": "media_player.avr"}, "cursor",
+             ["media_play", "volume_down", "volume_up"]),
+            ("music", {"player": "media_player.skip_only"}, "none", []),
+            ("tv", {"display": "media_player.display", "remote": "remote.fixture", "volume": "media_player.avr"},
+             "device", []),
+        ):
+            with self.subTest(template=template, roles=roles):
+                page = await self.ws("draft_template", template=template, entities=roles, interactive=True)
+                self.assertEqual((page["presentation"], page["dpad"]), (template, dpad))
+                self.assertEqual([item["action"]["kind"] for item in page["items"]], kinds)
+                for placement in [page, *page["items"], *page["controls"].values(), *page["fields"].values()]:
+                    if "icon" in placement:
+                        self.assertIn(placement["icon"], icons)
+                candidate = item_draft()
+                candidate["version"] = 3
+                candidate["pages"]["1"] = page
+                self.assertEqual(validate_draft(candidate)["pages"]["1"], page)
+                if template == "tv":
+                    self.assertNotIn("soft_2", page["controls"])
+                    self.assertEqual([page["controls"][key]["action"]["target"] for key in ("soft_1", "ok", "volume_up")],
+                                     ["media_player.display", "remote.fixture", "media_player.avr"])
+        rejected = await self.ws("draft_template", template="tv", interactive=True,
+                                 entities={"display": "media_player.display", "remote": "media_player.skip_only"})
+        self.assertEqual(rejected["error"], "invalid_template")
+
+    async def test_visual_climate_plans_and_one_armed_step_report_confirmed_target(self):
+        target = "climate.fixture"
+        attrs = {"supported_features": ClimateEntityFeature.TARGET_TEMPERATURE_RANGE, "temperature_unit": "°F",
+                 "hvac_modes": ["off", "heat_cool"], "target_temp_step": .5, "current_temperature": 66,
+                 "min_temp": 50, "max_temp": 90, "target_temp_low": 68, "target_temp_high": 69}
+        self.hass.states.async_set(target, "heat_cool", attrs)
+        page = await self.ws("draft_template", template="climate", entities={"climate": target}, interactive=True)
+        candidate = item_draft()
+        candidate["version"] = 3
+        candidate["pages"]["1"] = page
+        calls = []
+
+        async def set_temperature(call):
+            calls.append(dict(call.data))
+            self.hass.states.async_set(target, "heat_cool",
+                                       {**attrs, "target_temp_low": call.data["target_temp_low"]})
+
+        self.hass.services.async_register("climate", "set_temperature", set_temperature)
+        readings = {"1": {"kind": "heat_target", "target": target}}
+        item_actions = {str(item["id"]): item["action"] for item in page["items"]}
+        initial = await self.ws("draft_preview", readouts=readings, item_actions=item_actions)
+        self.assertEqual(initial["fields"], {"1": "68°F"})
+        self.assertEqual(initial["items"]["2"]["status"], "preview")
+        sim = await self.ws("draft_preview", draft=candidate, page_id=1, item_id=2)
+        self.assertEqual(sim["action"]["proposed"], 68.5)
+        self.assertEqual(calls, [])
+        session = {}
+        token = (await self.ws("draft_test_mode", subscriptions=session, armed=True))["token"]
+        payload = dict(subscriptions=session, draft=candidate, page_id=1, token=token, item_id=2)
+        result = await self.ws("draft_test_press", **payload, press_id=1)
+        self.assertEqual((result["status"], result["readback"]), ("success", "68.5°F"))
+        self.assertEqual((await self.ws("draft_test_press", **payload, press_id=1))["status"], "busy")
+        self.assertEqual((await self.ws("draft_test_press", **payload, press_id=2))["status"], "limit")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0]["target_temp_low"], calls[0]["target_temp_high"]), (68.5, 69))
+        fresh = await self.ws("draft_preview", readouts=readings, item_actions=item_actions)
+        self.assertEqual((fresh["fields"]["1"], fresh["items"]["2"]["status"]), ("68.5°F", "limit"))
+        self.hass.states.async_set(target, "unavailable", attrs)
+        lost = await self.ws("draft_preview", readouts=readings, item_actions=item_actions)
+        self.assertIsNone(lost["fields"]["1"])
+        self.assertEqual({plan["status"] for plan in lost["items"].values()}, {"unavailable"})
+        self.assertEqual(await self.remote.store.async_load(), self.base)
+
+    async def test_templates_filter_features_and_keep_independent_roles(self):
+        states = {
+            "climate.range": ("heat_cool", {"supported_features": 2, "hvac_modes": ["heat_cool"]}),
+            "climate.heat": ("off", {"supported_features": 1, "hvac_modes": ["off", "heat"]}),
+            "climate.basic": ("off", {"supported_features": 0}),
+            "fan.office": ("on", {"supported_features": 49}),
+            "fan.basic": ("off", {"supported_features": 32}),
+            "media_player.screen": ("on", {"supported_features": 384, "source": "HDMI"}),
+            "remote.box": ("on", {}),
+            "media_player.sound": ("on", {"supported_features": 1032}),
+            "media_player.music": ("playing", {"supported_features": 16385}),
+            "script.devices": ("off", {}),
+            "automation.setup": ("on", {}),
+        }
+        for entity, (state, attrs) in states.items():
+            self.hass.states.async_set(entity, state, attrs)
+
+        async def template(kind, **entities):
+            return await self.ws("draft_template", template=kind, entities=entities)
+
+        def binding(page, key):
+            return page["controls"][key]["action"]
+
+        blank = await template("blank")
+        self.assertEqual((blank["mode"], blank["controls"], blank["fields"]), ("menu", {}, {}))
+        climate = await template("climate", climate="climate.range")
+        self.assertEqual([f["kind"] for f in climate["fields"].values()], ["room_temperature", "heat_target", "cool_target"])
+        self.assertEqual({binding(climate, key)["kind"] for key in ("up", "down", "left", "right")},
+                         {"heat_up", "heat_down", "cool_up", "cool_down"})
+        heat = await template("climate", climate="climate.heat")
+        self.assertEqual(len(heat["fields"]), 2)
+        self.assertNotIn("right", heat["controls"])
+        basic = await template("climate", climate="climate.basic")
+        self.assertEqual(basic["controls"], {"soft_4": {"label": "Back", "back": True}})
+        fan = await template("fan", fan="fan.office")
+        self.assertEqual([f["kind"] for f in fan["fields"].values()], ["fan_power", "fan_speed"])
+        self.assertEqual(binding(fan, "soft_3")["kind"], "fan_speed_up")
+        basic = await template("fan", fan="fan.basic")
+        self.assertEqual(binding(basic, "soft_1")["kind"], "fan_on")
+        self.assertNotIn("soft_3", basic["controls"])
+        tv = await template("tv", display="media_player.screen", remote="remote.box",
+                            volume="media_player.sound", power="script.devices", setup="automation.setup")
+        self.assertEqual(tv["on_entry"], {"kind": "automation", "target": "automation.setup"})
+        self.assertEqual(binding(tv, "soft_1")["target"], "script.devices")
+        self.assertEqual(binding(tv, "soft_2")["target"], "media_player.screen")
+        self.assertEqual(binding(tv, "ok")["target"], "remote.box")
+        self.assertEqual(binding(tv, "volume_up")["target"], "media_player.sound")
+        self.assertEqual(binding(tv, "mute")["kind"], "mute_toggle")
+        player = await template("tv", display="media_player.screen", remote="media_player.music")
+        self.assertEqual(binding(player, "ok")["kind"], "media_play")
+        self.assertNotIn("volume_up", player["controls"])
+        music = await template("music", player="media_player.music", volume="media_player.sound")
+        self.assertEqual(binding(music, "soft_2")["target"], "media_player.music")
+        self.assertEqual(binding(music, "volume_down")["target"], "media_player.sound")
+        for kind, choices in (("tv", {"display": "remote.box"}), ("music", {"player": "media_player.screen"}),
+                              ("tv", {"display": "media_player.screen", "volume": "media_player.music"}),
+                              ("fan", {}), ("blank", {"power": "script.devices"})):
+            self.assertEqual((await template(kind, **choices))["error"], "invalid_template")
+
+    async def test_native_feature_flags_enable_office_templates_and_fan_speed_test(self):
+        fan = "fan.office"
+        flags = FanEntityFeature.SET_SPEED | FanEntityFeature.TURN_ON | FanEntityFeature.TURN_OFF
+        self.hass.states.async_set(fan, "on", {"supported_features": flags, "percentage": 1})
+        self.assertIs(type(self.hass.states.get(fan).attributes["supported_features"]), FanEntityFeature)
+        fan_page = await self.ws("draft_template", template="fan", entities={"fan": fan})
+        self.assertEqual(fan_page["fields"]["2"]["kind"], "fan_speed")
+        self.assertEqual(fan_page["controls"]["soft_3"]["action"]["kind"], "fan_speed_up")
+
+        self.hass.states.async_set("media_player.display", "on", {"device_class": "tv"})
+        self.hass.states.async_set("media_player.office", "playing", {
+            "supported_features": MediaPlayerEntityFeature.PLAY | MediaPlayerEntityFeature.VOLUME_SET,
+        })
+        tv = await self.ws("draft_template", template="tv", entities={
+            "display": "media_player.display", "volume": "media_player.office",
+        })
+        self.assertIn("volume_up", tv["controls"])
+        music = await self.ws("draft_template", template="music", entities={"player": "media_player.office"})
+        self.assertEqual(music["controls"]["soft_1"]["action"]["kind"], "media_play")
+        self.hass.states.async_set("climate.office", "heat_cool", {
+            "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE_RANGE,
+        })
+        climate = await self.ws("draft_template", template="climate", entities={"climate": "climate.office"})
+        self.assertEqual({field["kind"] for field in climate["fields"].values()},
+                         {"room_temperature", "heat_target", "cool_target"})
+        self.hass.states.async_set("cover.office", "open", {"supported_features": CoverEntityFeature.CLOSE})
+        cover = plan_action({"kind": "close_cover", "target": "cover.office"}, self.hass.states.get("cover.office"), "°F")
+        self.assertEqual(cover["status"], "preview")
+        self.hass.states.async_set("fan.invalid", "on", {"supported_features": True})
+        invalid = plan_action({"kind": "fan_speed_up", "target": "fan.invalid"}, self.hass.states.get("fan.invalid"), "°F")
+        self.assertEqual(invalid["status"], "unsupported")
+
+        calls = []
+
+        async def adjust(call):
+            calls.append(call.service)
+            self.assertEqual(call.data["entity_id"], fan)
+            state = self.hass.states.get(fan)
+            step = 1 if call.service == "increase_speed" else -1
+            self.hass.states.async_set(fan, "on", {**state.attributes, "percentage": state.attributes["percentage"] + step})
+
+        for name in ("increase_speed", "decrease_speed"):
+            self.hass.services.async_register("fan", name, adjust)
+
+        draft = deepcopy(DEFAULT_DRAFT)
+        draft["pages"]["3"] = fan_page
+        simulation = await self.ws("draft_preview", draft=draft, page_id=3, button_id="soft_3")
+        self.assertEqual((simulation["action"]["status"], simulation["fields"]["2"], calls), ("preview", "1%", []))
+        session = {}
+        token = (await self.ws("draft_test_mode", subscriptions=session, armed=True))["token"]
+        for press, key, reported in [(1, "soft_3", "2%"), (2, "soft_2", "1%")]:
+            result = await self.ws("draft_test_press", subscriptions=session, draft=draft, page_id=3,
+                                   press_id=press, token=token, button_id=key)
+            self.assertEqual((result["status"], result["readback"]), ("success", reported))
+        self.assertEqual(calls, ["increase_speed", "decrease_speed"])
+        self.assertEqual(self.hass.states.get(fan).state, "on")
+
+    async def test_live_test_explicit_press_entry_disarm_and_isolated_scope(self):
+        draft = deepcopy(DEFAULT_DRAFT)
+        draft["pages"]["2"]["controls"]["soft_1"] = action("script", "script.fixture_run", "Run")
+        draft["pages"]["2"]["controls"]["soft_2"] = action("switch", "switch.missing", "Missing")
+        draft["pages"]["2"]["controls"]["soft_3"] = action("volume_up", "media_player.avr", "Volume")
+        draft["pages"]["2"]["on_entry"] = {"kind": "automation", "target": "automation.fixture_entry"}
+        events, subscriptions = [], {}
+
+        async def record(call):
+            events.append((call.service, dict(call.data), call.context.user_id))
+            if call.service == "fixture_run":
+                for target in ("media_player.tv", "media_player.avr"):
+                    await self.hass.services.async_call("media_player", "turn_on", {"entity_id": target},
+                                                        context=call.context, blocking=True)
+
+        self.hass.states.async_set("script.fixture_run", "off")
+        self.hass.states.async_set("automation.fixture_entry", "on")
+        self.hass.states.async_set("media_player.avr", "on", {"supported_features": 1024, "volume_level": .25})
+        for domain, service in (("script", "fixture_run"), ("automation", "trigger"),
+                                ("media_player", "turn_on"), ("media_player", "volume_up")):
+            self.hass.services.async_register(domain, service, record)
+
+        with self.assertRaises(Unauthorized):
+            await self.ws("draft_test_mode", user=False, subscriptions=subscriptions, armed=True)
+        token = (await self.ws("draft_test_mode", subscriptions=subscriptions, armed=True))["token"]
+
+        async def test_press(press_id, page_id=2, link=subscriptions, **gesture):
+            return await self.ws("draft_test_press", subscriptions=link, draft=draft, page_id=page_id,
+                                 token=token, press_id=press_id, **gesture)
+
+        await self.ws("draft_preview", draft=draft, page_id=2)
+        await self.ws("draft_preview", draft=draft, page_id=1, button_id="soft_1")
+        await self.ws("draft_preview", draft=draft, page_id=2, button_id="soft_4")
+        await self.ws("draft_preview", draft=draft, page_id=2, button_id="soft_1")
+        await self.ws("draft_preview", draft=draft, page_id=2, entry=True)
+        self.assertEqual((await test_press(1))["error"], "invalid_draft")
+        self.assertEqual((await test_press(2, page_id=1, button_id="soft_1"))["error"], "invalid_draft")
+        self.assertEqual((await test_press(3, button_id="soft_4"))["error"], "invalid_draft")
+        self.assertEqual((await test_press(4, link={}, button_id="soft_1"))["status"], "disarmed")
+        self.assertEqual((await test_press(4, button_id="soft_2"))["status"], "unavailable")
+        self.assertEqual(events, [])
+        self.assertEqual((await test_press(5, button_id="soft_1"))["status"], "success")
+        self.assertEqual([event[:2] for event in events], [
+            ("fixture_run", {}), ("turn_on", {"entity_id": "media_player.tv"}), ("turn_on", {"entity_id": "media_player.avr"}),
+        ])
+        self.assertTrue(all(event[2] == "fixture-admin" for event in events))
+        self.assertEqual((await test_press(5, button_id="soft_1"))["status"], "busy")
+        self.assertEqual((await test_press(6, entry=True))["status"], "success")
+        self.assertEqual(events[-1][:2], ("trigger", {"entity_id": "automation.fixture_entry", "skip_condition": False}))
+        pending = await test_press(7, button_id="soft_3")
+        self.assertEqual((pending["status"], pending["readback"]), ("pending", "25%"))
+        self.hass.services.async_remove("media_player", "volume_up")
+        self.assertEqual((await test_press(8, button_id="soft_3"))["status"], "failed")
+        await self.ws("draft_test_mode", subscriptions=subscriptions, armed=False)
+        self.assertEqual((await test_press(9, entry=True))["status"], "disarmed")
+        self.assertEqual(len(events), 5)
+        self.assertEqual((await self.ws("draft_get"))["revision"], 0)
+        self.assertEqual(self.remote.revision, 7)
+
+    async def test_live_temperature_confirms_real_readback_and_revokes_queued_press(self):
+        draft = deepcopy(DEFAULT_DRAFT)
+        draft["pages"]["4"]["controls"]["soft_1"] = action("heat_up", "climate.test_range", "Heat +")
+        attrs = {"temperature_unit": "°F", "current_temperature": 63, "target_temp_low": 67,
+                 "target_temp_high": 74, "min_temp": 50, "max_temp": 90, "target_temp_step": .5,
+                 "supported_features": 2}
+        self.hass.states.async_set("climate.test_range", "heat_cool", attrs)
+        applied = []
+
+        async def report(call):
+            new = {key: call.data[key] for key in ("target_temp_low", "target_temp_high")}
+            applied.append(new)
+            self.hass.states.async_set("climate.test_range", "heat_cool", {**attrs, **new})
+
+        self.hass.services.async_register("climate", "set_temperature", report)
+        session = {}
+        token = (await self.ws("draft_test_mode", subscriptions=session, armed=True))["token"]
+
+        async def press(press_id):
+            return await self.ws("draft_test_press", subscriptions=session, draft=draft, page_id=4,
+                                 token=token, press_id=press_id, button_id="soft_1")
+
+        result = await press(1)
+        self.assertEqual((result["status"], result["readback"]), ("success", "67.5°F"))
+        self.assertEqual(applied, [{"target_temp_low": 67.5, "target_temp_high": 74}])
+        async with self.remote.effect_lock:
+            deferred = asyncio.create_task(press(2))
+            async with asyncio.timeout(1):
+                while not session[integration.DRAFT_TEST].busy:
+                    await asyncio.sleep(0)
+            # The real WebSocket close invokes all connection subscription cleanup callbacks.
+            session.pop(integration.DRAFT_TEST)()
+        self.assertEqual((await deferred)["status"], "disarmed")
+        self.assertEqual(len(applied), 1)
+
+    async def test_input_select_round_trips_and_live_test_uses_exact_current_options(self):
+        target, primary, alternate = "input_select.activity", " Movie ", "Music 🎵"
+        draft = item_draft()
+        binding = action("input_select", target, "Activity")
+        binding["action"].update(primary=primary, alternate=alternate)
+        draft["pages"]["2"]["controls"]["soft_1"] = binding
+        with self.assertRaisesRegex(ValueError, "primary option"):
+            invalid = deepcopy(draft)
+            del invalid["pages"]["2"]["controls"]["soft_1"]["action"]["primary"]
+            validate_draft(invalid)
+        with self.assertRaisesRegex(ValueError, "input_select entity"):
+            invalid = deepcopy(draft)
+            invalid["pages"]["2"]["controls"]["soft_1"]["action"]["target"] = "select.activity"
+            validate_draft(invalid)
+        saved = await self.ws("draft_save", draft=draft, revision=0)
+        self.assertEqual(await DraftStore(self.hass, self.entry.entry_id).load(), saved)
+        self.assertEqual(saved["draft"]["pages"]["2"]["controls"]["soft_1"], binding)
+        exported = compose_layout(saved["draft"])
+        self.assertIs(json.loads(exported)["pages"]["2"]["controls"]["soft_1"]["action"], True)
+        for private_value in (target, primary, alternate):
+            self.assertNotIn(private_value.encode(), exported)
+
+        options = {"options": [primary, alternate, "Other"]}
+        self.hass.states.async_set(target, "Other", options)
+        calls = []
+
+        async def select(call):
+            self.assertEqual(call.data["entity_id"], target)
+            value = call.data["option"]
+            calls.append(value)
+            self.hass.states.async_set(target, value, self.hass.states.get(target).attributes)
+
+        self.hass.services.async_register("input_select", "select_option", select)
+        gesture = {"page_id": 2, "button_id": "soft_1"}
+        preview = await self.ws("draft_preview", draft=draft, **gesture)
+        self.assertEqual(preview["action"]["data"], {"option": primary})
+        self.assertEqual(calls, [])
+        subscriptions = {}
+        token = (await self.ws("draft_test_mode", armed=True, subscriptions=subscriptions))["token"]
+
+        async def press(press_id):
+            return await self.ws("draft_test_press", draft=draft, token=token, press_id=press_id,
+                                 subscriptions=subscriptions, **gesture)
+
+        for press_id, expected in enumerate((primary, alternate, primary), 1):
+            result = await press(press_id)
+            self.assertEqual((result["status"], result["readback"]), ("success", expected))
+        self.hass.states.async_set(target, primary, {"options": [primary]})
+        self.assertEqual((await press(4))["status"], "unsupported")
+        del binding["action"]["alternate"]
+        for press_id in (5, 6):
+            self.assertEqual((await press(press_id))["readback"], primary)
+        self.hass.states.async_set(target, "Other", {"options": ["Other"]})
+        self.assertEqual((await press(7))["status"], "unsupported")
+        self.assertEqual(calls, [primary, alternate, primary, primary, primary])
 
     async def test_create_link_preview_validate_save_reopen_and_keep_014_bindings(self):
         first = await self.ws("draft_get")

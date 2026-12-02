@@ -1,6 +1,6 @@
 # Almost Universal handheld bench candidate
 
-The physically tested layout is documented below. The [separate visual polish image](../../docs/handheld-native-polish.md#staged-polish-image) uses the same wire contract and stock recovery path.
+This record covers the early physically tested layout. The [current project status](../../docs/project-status.md) tracks later DSP and Home Assistant builds.
 
 The DSP starts on **Activities**. The layout candidate uses native LVGL labels in the existing 240 × 320 `nodev` container. Menu tiles use two 103-pixel columns at x 14 and 123 with a six-pixel gutter and a lime focus fill. TV mode reuses the four tile objects as 60-pixel caption slots beginning at y 274. The direction pad moves only to occupied adjacent positions. OK opens a focused screen. Physical Back returns to the parent and restores its focus. Physical Back at Activities and A–D in Menu mode are inactive.
 

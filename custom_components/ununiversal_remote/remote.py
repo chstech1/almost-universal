@@ -8,30 +8,34 @@ from secrets import token_urlsafe
 
 from homeassistant.components import mqtt
 from homeassistant.components.mqtt.util import async_wait_for_mqtt_client
-from homeassistant.core import callback
+from homeassistant.core import Context, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
 
+from .authored_bench import (
+    AUTHORED_BUTTON_EVENT, AUTHORED_TILE_EVENT, MAX_OBSERVATIONS, OfficeLightsBench, OfficeLightsPress, deployment_pin,
+)
 from .menu import (
     BUTTON_IDS,
     CONTROLS,
     DOMAIN,
     ENTITY_ACTIONS,
     SAMPLE_MENU,
+    TEMPERATURE_ACTIONS,
     resolve_press,
     screen_payload,
     temperature_change,
     temperature_status,
     validate_menu,
 )
-from .menu_draft import DraftStore, validate_entry_action
+from .menu_draft import DraftStore, plan_action, validate_entry_action
 from .page_entry import PageEntrySession
 from .protocol import compile_menu, decode_event
 from .stock import (
-    STOCK_HANDHELD_MODE, STOCK_MODES, STOCK_SAMPLES, URM1_MODE,
-    StockRemote, decode_stock_event, decode_stock_page_entry,
+    AUTHORED_TILE_KIND, STOCK_HANDHELD_MODE, STOCK_MODES, STOCK_SAMPLES, URM1_MODE,
+    StockRemote, decode_authored_action, decode_stock_event, decode_stock_page_entry,
     stock_action_kinds, stock_bindable, stock_button_name, stock_menu,
 )
 
@@ -39,6 +43,10 @@ LOGGER = logging.getLogger(__name__)
 INPUT_EVENT = f"{DOMAIN}_input"
 PAGE_ENTRY_EVENT = f"{DOMAIN}_page_entry"
 _UNCHANGED = object()
+
+
+class ConfirmationPending(TimeoutError):
+    """Home Assistant accepted the command but the device has yet to report it."""
 
 
 class Remote:
@@ -50,10 +58,13 @@ class Remote:
         self.remote_id = entry.data["remote_id"]
         self.prefix = f"{DOMAIN}/{self.remote_id}"
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
-        self.drafts = DraftStore(hass, entry.entry_id)
+        self._office_lights = None
+        self._last_office_lights = None
+        self.drafts = DraftStore(hass, entry.entry_id, on_commit=self._draft_saved)
         self._page_entries = None
         self.tv_entry_action = None
         self.lock = asyncio.Lock()
+        self.effect_lock = asyncio.Lock()
         self.effects = asyncio.Queue(maxsize=128)
         self.revision = 0
         self.unsubscribers = []
@@ -122,6 +133,7 @@ class Remote:
 
     async def stop(self):
         """Unsubscribe and stop accepting actions before unloading."""
+        self._stop_office_lights("entry_unloaded")
         if self._page_entries is not None:
             self._page_entries.close()
         self.mqtt_connected = False
@@ -169,20 +181,53 @@ class Remote:
     def editor_menu(self):
         return self.stock_menus[self.ble_mode] if self.ble_mode in STOCK_MODES else self.menu
 
-    def make_page_entry_session(self, activation, draft, generation, layout_sha256):
-        """Bind an acknowledged configuration when a matching transport exists."""
-        if (self.ble_mode != STOCK_HANDHELD_MODE or self.ble is None
-                or activation is None or not self.ble.is_active(activation)):
-            return None
-        session = PageEntrySession(activation, draft, generation, layout_sha256,
-                                   self.ble.is_active, self._run_effect)
+    def _draft_saved(self):
         if self._page_entries is not None:
-            if (self._page_entries.activation is activation
-                    and generation <= self._page_entries.generation):
-                raise ValueError("Page entry requires a newer acknowledged generation.")
             self._page_entries.close()
-        self._page_entries = session
-        return session
+        self._stop_office_lights("draft_saved")
+
+    async def make_page_entry_session(self, activation, revision, generation, layout_sha256):
+        """Bind a transport-supplied acknowledgement to the exact current saved draft."""
+        ble = self.ble
+        if self.ble_mode != STOCK_HANDHELD_MODE or ble is None or not ble.is_active(activation):
+            return None
+        async with self.drafts.locked_snapshot() as saved:
+            if self.ble is not ble or not ble.is_active(activation):
+                return None
+            if type(revision) is not int or revision < 1 or revision != saved["revision"]:
+                raise ValueError("Page entry requires the current saved draft revision.")
+            session = PageEntrySession(
+                activation, saved, generation, layout_sha256,
+                lambda candidate: self.ble is ble and ble.is_active(candidate),
+                self._run_effect, locked_snapshot=self.drafts.locked_snapshot,
+            )
+            if self._page_entries is not None:
+                if self._page_entries.activation is activation and generation <= self._page_entries.generation:
+                    raise ValueError("Page entry requires a newer acknowledged generation.")
+                self._page_entries.close()
+            self._page_entries = session
+            return session
+
+    def authored_status(self, saved_revision):
+        """Describe established runtime facts without initiating BLE work."""
+        activation = self.ble.active if self.ble is not None else None
+        connected = activation is not None and self.ble.is_active(activation)
+        page_entry = self._page_entries
+        acknowledged = (connected and page_entry is not None and page_entry.activation is activation
+                        and page_entry.active and page_entry.revision == saved_revision)
+        bench = self._office_lights
+        current_pin = bench is not None and not bench.expired and bench.pin.revision == saved_revision
+        pinned = current_pin and connected and bench.activation is activation
+        enabled = (current_pin and bench.context is not None
+                   and (bench.ordinary or (pinned and len(bench.outcomes) < len(bench.slots))))
+        return {
+            "paired_address": self.ble_address or None,
+            "connected": connected,
+            "acknowledged_revision": page_entry.revision if acknowledged else None,
+            "pinned_revision": bench.pin.revision if pinned else None,
+            "dispatch_enabled": enabled,
+            "dispatch_ready": pinned and enabled,
+        }
 
     def validate_editor_menu(self, draft):
         if self.ble_mode in STOCK_MODES:
@@ -323,9 +368,190 @@ class Remote:
             if effect:
                 self.effects.put_nowait((effect, None))
 
-    async def _ble_event(self, activation, payload):
+    def _stop_office_lights(self, reason):
+        if bench := self._office_lights:
+            bench.record("trial_ended", {"reason": reason})
+            self._last_office_lights = bench.status(reason)
+            self._office_lights = None
+            self.ble.bench_trace = None
+            self.ble.set_bench_keepalive()
+
+    def _lose_office_activation(self, bench, reason):
+        if bench.activation is None:
+            return
+        bench.last_activation_loss = reason
+        bench.record("activation_invalidated", {"reason": reason})
+        if bench.context is not None and not bench.ordinary:
+            self._stop_office_lights(reason)
+        else:
+            bench.lose_activation()
+            self.ble.set_bench_keepalive()
+
+    def _trace_office_transport(self, event, details):
+        bench = self._office_lights
+        if bench is None:
+            return
+        if bench.expired:
+            self._stop_office_lights("expired")
+            return
+        if bench.context is None or event != "notification":
+            bench.record(event, details)
+        if event in ("gatt_disconnected", "gatt_session_ended", "package_replaced"):
+            self._lose_office_activation(bench, event)
+
+    def _current_office_lights(self):
+        bench = self._office_lights
+        if bench:
+            if bench.expired:
+                self._stop_office_lights("expired")
+            elif bench.activation is not None and not self.ble.is_active(bench.activation):
+                self._lose_office_activation(bench, "activation_replaced_or_disconnected")
+        return self._office_lights
+
+    def _checked_office_actions(self, bench, saved):
+        try:
+            return bench.pin.actions(saved)
+        except ValueError:
+            self._stop_office_lights("saved_pin_mismatch")
+            raise
+
+    def _validate_office_activation(self, bench, activation, saved):
+        if self._current_office_lights() is not bench or not self.ble.is_active(activation):
+            return False
+        actions = self._checked_office_actions(bench, saved)
+        if bench.activation is None:
+            bench.activation = activation
+            if not bench.ordinary:
+                self.ble.set_bench_keepalive(activation, bench.deadline)
+            bench.record("activation_validated", {"relinked": True})
+        return actions if bench.activation is activation else None
+
+    async def _office_status(self):
+        bench = self._current_office_lights()
+        if bench and bench.activation is None and self.ble.is_active(activation := self.ble.active):
+            try:
+                async with self.drafts.locked_snapshot() as saved:
+                    self._validate_office_activation(bench, activation, saved)
+            except (HomeAssistantError, OSError, ValueError):
+                if self._office_lights is bench:
+                    self._stop_office_lights("saved_snapshot_unavailable")
+            bench = self._current_office_lights()
+        return bench.status() if bench else self._last_office_lights or {"mode": "inactive"}
+
+    async def office_lights_bench(self, mode, context, manifest=None):
+        """Manage supervised observation and runtime-only authored controls."""
+        async with self.lock:
+            if mode in ("stop", "disable"):
+                self._stop_office_lights(f"operator_{mode}")
+                return await self._office_status()
+            if mode in ("observe", "enable"):
+                self._stop_office_lights("new_trial" if mode == "observe" else "operator_enable")
+                pin = deployment_pin(manifest)
+                if (self.ble_mode != STOCK_HANDHELD_MODE or not isinstance(self.ble, StockRemote)
+                        or self.ble.address.casefold() != pin.address
+                        or self.ble.manufacturer_id.hex() != pin.manufacturer_id):
+                    raise ValueError("The deployed pin requires its paired stock handheld.")
+                activation = self.ble.active
+                async with self.drafts.locked_snapshot() as saved:
+                    actions = pin.actions(saved)
+                    if not self.ble.is_active(activation):
+                        raise ValueError("Connect the paired handheld before starting authored controls.")
+                    bench = OfficeLightsBench(pin, activation, tuple(actions), ordinary=mode == "enable",
+                                              context=context if mode == "enable" else None)
+                    self._office_lights = bench
+                    self._last_office_lights = None
+                    self.ble.bench_trace = self._trace_office_transport
+                    if not bench.ordinary:
+                        self.ble.set_bench_keepalive(activation, bench.deadline)
+                    bench.record("activation_validated", {"relinked": False})
+                    return bench.status()
+            if mode == "status":
+                return await self._office_status()
+            bench = self._current_office_lights()
+            if mode != "arm" or bench is None or bench.ordinary or bench.activation is None:
+                raise ValueError("Start a new Office Lights observation on the paired handheld.")
+            async with self.drafts.locked_snapshot() as saved:
+                if not self._validate_office_activation(bench, bench.activation, saved):
+                    raise ValueError("The Office Lights observation has ended.")
+                bench.arm(context)
+                self.ble.set_bench_keepalive(bench.activation, bench.deadline)
+                return bench.status()
+
+    def _office_lights_event(self, press, outcome):
+        event = AUTHORED_TILE_EVENT if press.kind == AUTHORED_TILE_KIND else AUTHORED_BUTTON_EVENT
+        self.hass.bus.async_fire(event, {**press.details, "status": outcome})
+
+    async def _accept_office_lights(self, report, activation, received_at):
+        kind, page, slot, timestamp, tag = report
+        bench = self._current_office_lights()
+        if bench is None:
+            return
+        key = bench.pin.slot(kind, page, slot)
+        if key is None:
+            return
+        press = OfficeLightsPress(bench, key, kind, page, slot, timestamp)
+        if not bench.accepts(received_at, tag):
+            reason = "tag_mismatch" if tag != bench.pin.tag else "before_mode_started"
+            bench.record("report_rejected", {"reason": reason, **press.details})
+            return
+        if key in bench.reserved:
+            return
+        try:
+            async with self.drafts.locked_snapshot() as saved:
+                if not (actions := self._validate_office_activation(bench, activation, saved)):
+                    return
+                if key not in actions:
+                    bench.record("report_rejected", {"reason": "unbound_slot", **press.details})
+                    return
+                if bench.context is None:
+                    if sum(bench.observations.values()) < max(MAX_OBSERVATIONS, len(bench.slots) * 4):
+                        bench.observations[key] += 1
+                        bench.activation_observations[key] += 1
+                        bench.record("report_validated", press.details)
+                        self._office_lights_event(press, "observed")
+                    else:
+                        bench.record("report_rejected", {"reason": "observation_limit", **press.details})
+                elif key not in bench.reserved and not self.effects.full():
+                    bench.reserved.add(key)
+                    self.effects.put_nowait((press, activation))
+        except (HomeAssistantError, OSError, ValueError):
+            if self._office_lights is bench:
+                self._stop_office_lights("saved_snapshot_unavailable")
+
+    async def _run_office_lights_press(self, press, activation):
+        bench = press.bench
+        try:
+            async with self.drafts.locked_snapshot() as saved:
+                if self._current_office_lights() is not bench or bench.activation is not activation:
+                    return
+                action = self._checked_office_actions(bench, saved)[press.key]
+                state = self.hass.states.get(action["target"])
+                plan = plan_action(action, state, self.hass.config.units.temperature_unit)
+                outcome = plan["status"]
+                if outcome == "preview":
+                    context = Context(user_id=bench.context.user_id, parent_id=bench.context.id)
+                    try:
+                        await self._run_effect(action, plan=plan, context=context)
+                    except ConfirmationPending:
+                        outcome = "confirmation_pending"
+                    except (HomeAssistantError, OSError, ValueError, TimeoutError):
+                        outcome = "failed"
+                    else:
+                        outcome = "dispatched"
+                bench.outcomes[press.key] = outcome
+                self._office_lights_event(press, outcome)
+        except (HomeAssistantError, OSError, ValueError):
+            if self._office_lights is bench:
+                self._stop_office_lights("saved_snapshot_unavailable")
+            LOGGER.warning("Authored controls ended because the saved draft could not be verified")
+
+    async def _ble_event(self, activation, payload, *, received_at=None):
         async with self.lock:
             if not self.ble.is_active(activation):
+                return
+            if received_at is not None:
+                if report := decode_authored_action(payload, self.ble_mode):
+                    await self._accept_office_lights(report, activation, received_at)
                 return
             timestamp = decode_stock_page_entry(payload, self.ble_mode)
             if timestamp is not None:
@@ -372,14 +598,20 @@ class Remote:
         while True:
             effect, activation = await self.effects.get()
             try:
-                if activation is None or self.ble.is_active(activation):
-                    await self._run_effect(effect)
+                async with self.effect_lock:
+                    if activation is None or self.ble.is_active(activation):
+                        if isinstance(effect, OfficeLightsPress):
+                            await self._run_office_lights_press(effect, activation)
+                        else:
+                            await self._run_effect(effect)
             except (HomeAssistantError, ValueError, TimeoutError) as error:
-                LOGGER.warning("Remote action %s failed: %s", effect["kind"], str(error) or "timed out")
+                LOGGER.warning("Remote action failed: %s", str(error) or "timed out")
             finally:
+                if isinstance(effect, OfficeLightsPress) and effect.bench.ordinary and effect.bench.activation is activation:
+                    effect.bench.reserved.discard(effect.key)
                 self.effects.task_done()
 
-    async def _run_effect(self, effect):
+    async def _run_effect(self, effect, *, plan=None, context=None):
         kind, target = effect["kind"], effect["target"]
         if kind == "ir":
             if not await self._publish("ir", {"command_id": target}):
@@ -390,23 +622,34 @@ class Remote:
         state = self.hass.states.get(target)
         if state is None or state.state in ("unavailable", "unknown"):
             raise ValueError(f"{target} is unavailable.")
+        options = {"blocking": True}
+        if context is not None:
+            options["context"] = context
         if kind == "automation":
             await self.hass.services.async_call("automation", "trigger", {"skip_condition": False},
-                                                target={"entity_id": target}, blocking=True)
+                                                target={"entity_id": target}, **options)
             return
         if kind in ENTITY_ACTIONS:
             domain, service = ENTITY_ACTIONS[kind]
             if kind == "script":
-                await self.hass.services.async_call(domain, target.split(".", 1)[1], blocking=True)
+                await self.hass.services.async_call(domain, target.split(".", 1)[1], **options)
             else:
                 await self.hass.services.async_call(
-                    domain, service, target={"entity_id": target}, blocking=True
+                    domain, service, target={"entity_id": target}, **options
                 )
             return
+        if plan is not None:
+            if kind in TEMPERATURE_ACTIONS:
+                await self._set_temperature(target, plan["data"], **options)
+            else:
+                domain, service = plan["service"].split(".", 1)
+                await self.hass.services.async_call(domain, service, plan["data"],
+                                                    target={"entity_id": target}, **options)
+            return
         if data := temperature_change(state.state, state.attributes, kind):
-            await self._set_temperature(target, data)
+            await self._set_temperature(target, data, **options)
 
-    async def _set_temperature(self, entity, data):
+    async def _set_temperature(self, entity, data, **options):
         """Wait for confirmation before the next queued adjustment reads state."""
         confirmed = self.hass.loop.create_future()
 
@@ -424,12 +667,15 @@ class Remote:
 
         unsubscribe = async_track_state_change_event(self.hass, [entity], updated)
         try:
-            async with asyncio.timeout(5):
-                await self.hass.services.async_call(
-                    "climate", "set_temperature", dict(data),
-                    target={"entity_id": entity}, blocking=True,
-                )
+            async with asyncio.timeout(5) as timeout:
+                await self.hass.services.async_call("climate", "set_temperature", dict(data),
+                                                    target={"entity_id": entity}, **options)
                 if not matches(self.hass.states.get(entity)):
-                    await confirmed
+                    try:
+                        await confirmed
+                    except asyncio.CancelledError:
+                        if timeout.expired():
+                            raise ConfirmationPending("Waiting for the thermostat to report the requested target.") from None
+                        raise
         finally:
             unsubscribe()

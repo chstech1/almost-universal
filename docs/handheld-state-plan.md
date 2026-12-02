@@ -1,5 +1,11 @@
 # Live entity state on the handheld
 
+Live state on the physical spare remains unverified. The November 30 paired ARM and DSP builds advance the offline implementation. The first physical Climate reading depends on qualifying a compatible loader and independent recovery. [Current release and bench status](project-status.md#release-and-bench-status)
+
+## General page data
+
+The v2 offline ARM and DSP modules support one subscription for up to eight readouts on the active page. In the Home Assistant and processor simulators, three lights and a fan took one 12-byte request and one 34-byte response. Playback state, title, artist and song position can share the same response. The ARM relays records, the DSP owns the visible page, and Home Assistant owns the entity bindings. The experiments below record the earlier Climate proof. [Read/write firmware and fixture](../firmware/read-write/README.md)
+
 At 4:11:26.418 p.m. EST on November 20, Home Assistant showed `climate.home` available in `heat_cool`, with `current_temperature: 68` and `temperature_unit: °F`. The Climate proof reads that attribute from the current Home Assistant state. No thermostat service is involved.
 
 ## Read-only exchange
@@ -12,7 +18,7 @@ The session coalesces state changes to their latest values. It stays within eigh
 
 ## Firmware gate
 
-The repository's TV A build stays at 0.1.3. The offline patch adds a session factory and accepts a simulated sender for tests. The stock GATT handlers do not call it. A verified inbound carrier must deliver the logical payload over the same normal v4.8 session, with a reliable connection generation and bounded DSP RAM use. The current version handshake alone does not prove that capability. Verify the no-persistence behavior and physical readback before building a Climate firmware package or enabling any new write.
+The original state fixture used the 0.1.3 TV A build. The offline patch adds a session factory and accepts a simulated sender for tests. The stock GATT handlers do not call it. A verified inbound carrier must deliver the logical payload over the same normal v4.8 session, with a reliable connection generation and bounded DSP RAM use. The current version handshake alone does not prove that capability. Verify the no-persistence behavior and physical readback before building a Climate firmware package or enabling any new write.
 
 First prove the Climate snapshot against the Home Assistant States view and then a delta from a naturally changing room reading or an isolated simulator. Compare both value and unit. Verify Back, loss of link, and reconnect with a fresh snapshot. Confirm that the existing TV A binding still works under its original key-report contract.
 
@@ -60,6 +66,8 @@ Start with **one snapshot on opening Climate**. HA reads only `climate.home.curr
 Open questions before an ARM trial include custom ARM boot acceptance, a collision-free operation and IPC assignment, a safe fast path when the DSP is already awake, reliable session invalidation, space on both cores and application-independent restoration on V06. Offline tests can establish data handling and compatibility for modeled paths. Physical recovery from an ARM failure and the practical update rate require their own evidence.
 
 ### Wireless relay and 100 KiB transfer target
+
+The [ARM v4.8 decision record](arm-v48-climate-decision.md) selects the normal-parser experiment, identifies the interrupted bank-selector commit as a recovery blocker, and gives the one-reading protocol, memory budgets and validation gates. Keep the spare’s ARM stock.
 
 Start with an opt-in handler in the exact v4.8 ARM application. Use the existing normal BLE connection and add one request-bound Climate reply. Preserve the reset entry, KATA check, recovery service, OTA writer, resident DSP loader and boot metadata. The stock updater has two ARM destinations and verifies the new image before switching banks. A successful image CRC proves the staged bytes. A recoverable trial also requires a demonstrated path to the untouched stock bank when the candidate fails before application startup, or a separate verified MCU restore. A timed reset alone can select the same failed bank again. [Stock OTA and bank commit](firmware.md#bluetooth-recovery-uploader)
 

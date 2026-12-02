@@ -1,0 +1,53 @@
+--- a/analysis/universal-remote/v48/climate-proof/normal_parser.py
++++ b/analysis/universal-remote/v48/climate-proof/normal_parser.py
+@@ -40,7 +40,7 @@
+     target = ["clang", "--target=arm-none-eabi", "-mcpu=cortex-m3", "-mthumb"]
+     run([*target, "-fstack-usage", "-ffreestanding", "-fno-builtin", "-Oz", "-Wall", "-Wextra", "-Werror",
+          "-c", HERE / "normal_parser.c", "-o", work / "model.o"], check=True)
+-    for name, flags in (("stock", []), ("model", ["-DMODEL_RELAY"])):
++    for name, flags in [("stock", [])]:
+         run([*target, *flags, "-c", HERE / "normal_parser.S", "-o", work / "normal-asm.o"],
+             cwd=ROOT, check=True)
+         run([linker, "-T", script, "normal-asm.o", "model.o", "-o", f"normal-{name}.elf"],
+--- a/analysis/universal-remote/v48/climate-proof/climate_lifetime_probe.h
++++ b/analysis/universal-remote/v48/climate-proof/climate_lifetime_probe.h
+@@ -199,8 +199,20 @@
+     for (unsigned i = 0; i < count; ++i) {
+         struct lifetime_step step;
+         struct lifetime_trace trace = {0};
+-        memcpy(&step, data, sizeof step);
+-        data += sizeof step;
++        if (count == 255) {
++            /* Interactive OFFLINE interop uses semihost stdin, one complete step at a time. */
++            extern int fixture_read(void *, unsigned);
++            unsigned received = 0;
++            while (received < sizeof step) {
++                int n = fixture_read((uint8_t *)&step + received, sizeof step - received);
++                if (n <= 0 || (unsigned)n > sizeof step - received) return 11;
++                received += (unsigned)n;
++            }
++            if (step.operation == 'Q') return 0;
++        } else {
++            memcpy(&step, data, sizeof step);
++            data += sizeof step;
++        }
+         if (step.operation == 'T') {
+             now += step.owner.subscription;
+             trace.accepted = true;
+--- a/analysis/universal-remote/v48/climate-proof/renderer.S
++++ b/analysis/universal-remote/v48/climate-proof/renderer.S
+@@ -49,3 +49,14 @@
+     movi.n a2, 4
+     simcall
+     retw.n
++
++/* Xtensa simulator read(0, buffer, length). */
++.global fixture_read
++fixture_read:
++    entry a1, 32
++    mov.n a5, a3
++    mov.n a4, a2
++    movi.n a3, 0
++    movi.n a2, 3
++    simcall
++    retw.n

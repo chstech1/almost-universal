@@ -1,0 +1,11 @@
+test_capability_deadline_and_commit_fence (test_offline.RelayTest.test_capability_deadline_and_commit_fence) ... ok
+test_duplicate_open_and_single_slot (test_offline.RelayTest.test_duplicate_open_and_single_slot) ... ok
+test_fence_negative_control (test_offline.RelayTest.test_fence_negative_control) ... ok
+test_ingress_and_framing (test_offline.RelayTest.test_ingress_and_framing) ... ok
+test_revocation_and_reused_visit (test_offline.RelayTest.test_revocation_and_reused_visit) ... ok
+test_two_core_provider_round_trip (test_offline.RelayTest.test_two_core_provider_round_trip) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 1.589s
+
+OK

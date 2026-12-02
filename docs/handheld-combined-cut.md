@@ -1,10 +1,8 @@
 # Combined native menu design checklist
 
-Use this checklist for the 240 × 320 combined firmware cut. The biggest visual gains are a distinct title and mode hierarchy, left-inset tiles with recognizable icons, one obvious focus fill, and a TV screen with both a controls panel and aligned soft-key labels. Preserve the approved cursor, physical Back, device key, and soft D routing. [Approved 240 × 320 reference](handheld-native-visual-slice.md) · [Control rules](handheld-menu-spec.md#controls-by-mode)
+This reference records the November 20 combined firmware prototype and its 240 × 320 display checks. The biggest visual gains are a distinct title and mode hierarchy, left-inset tiles with recognizable icons, one obvious focus fill, and a TV screen with both a controls panel and aligned soft-key labels. Preserve the approved cursor, physical Back, device key, and soft D routing. [Control rules](handheld-menu-spec.md#controls-by-mode)
 
-Use the [combined UI acceptance card](handheld-combined-acceptance.md) to compare packaged pixels, the renderer model, and the approved target before the next physical check.
 
-Use the [Office display follow-up](handheld-office-display.md) for the shared header on all pages, the clean visual-only TV screen, and future Climate, device status, and activity routing.
 
 ## 1. Apply the stock font roles and palette
 
@@ -16,7 +14,7 @@ Coordinates below are x, y, width, height in LCD pixels. Use the existing stock 
 | Mode and supporting text | Stock compact face `stock_compact_font` at `0x20060A70`. It has a verified 16 px line height and 3 px baseline offset. Put the mode at `14,79,212,22`. Use compact for tile labels, glyphs, hints, feedback, captions, and the Climate readout. |
 | Large readout | Compact primary text is the measured Climate baseline. The larger stock title face can also be used for a confirmed value when it fits the combined build and a 32 px value box. Keep the label and freshness text compact. |
 
-Use the compact Activities header below for the Office controls follow-up. Other screens use the base title and mode placements. Use the approved palette across screens and convert intended RGB565 words once at the stock LVGL style boundary. Indexed image palettes follow the image encoder's BGRA path. [Verified native color path](handheld-native-polish.md#stock-color-path-and-corrected-build)
+Use the compact Activities header below for the Office controls follow-up. Other screens use the base title and mode placements. Use the approved palette across screens and convert intended RGB565 words once at the stock LVGL style boundary. Indexed image palettes follow the image encoder's BGRA path.
 
 | Role | Design sRGB | Intended RGB565 | Stock setter word |
 | --- | --- | --- | --- |
@@ -32,7 +30,7 @@ Use the compact Activities header below for the Office controls follow-up. Other
 
 ### Compact Activities header
 
-The Office controls follow-up moves the Activities title **31 px up** and the grid **26 px up**. Keep the original Office navigation, packaged tile art, and 240 × 320 palette. The new header applies to Activities. Nested, TV, and Office device screens use their existing bounds. [Exact Office DSP baseline](progress-2026-11-20.md#verified-on-the-v06-spare)
+The Office controls follow-up moves the Activities title **31 px up** and the grid **26 px up**. Keep the original Office navigation, packaged tile art, and 240 × 320 palette. The new header applies to Activities. Nested, TV, and Office device screens use their existing bounds. [Exact Office DSP baseline](first-hardware-milestone.md#current-evidence)
 
 ![Current Office layout beside compact Activities previews with mock 82 percent charge, mock 20 percent charge, and an absent reading](../images/handheld-activities-header-preview.png)
 
@@ -85,7 +83,7 @@ The grid uses x 14 and 123, 103 px tiles, a 6 px gap, and 5 px corners. In brows
 
 Use **Room controls → Climate**, the physical Back path, zero action tiles, and a blank footer. Render the label **Current temperature** at `14,105,212,20`, the value in primary text at `14,132,212,20`, and freshness in secondary text at `14,159,212,21`. If a later pass uses the larger value face, use a 32 px value box and move freshness to y 174 so the text clears.
 
-Use `climate.home.attributes.current_temperature` with its reported unit. The stock compact font contains the degree glyph. Show **--** and **No reading yet** before a valid sample. Show the reading and unit with a blank status once fresh. After link loss show the retained reading and unit with **Last known**. For an explicit unavailable field, clear the numeric display as specified in the state plan. Keep the existing physical Back and focus restoration. [Read-only state contract](handheld-state-plan.md#read-only-exchange) · [Layout samples](handheld-native-polish.md#read-only-climate-for-the-first-two-way-test)
+Use `climate.home.attributes.current_temperature` with its reported unit. The stock compact font contains the degree glyph. Show **--** and **No reading yet** before a valid sample. Show the reading and unit with a blank status once fresh. After link loss show the retained reading and unit with **Last known**. For an explicit unavailable field, clear the numeric display as specified in the state plan. Keep the existing physical Back and focus restoration. [Read-only state contract](handheld-state-plan.md#read-only-exchange)
 
 ## 4. Include the approved splash and verify the linked build
 
@@ -98,7 +96,7 @@ Use the exact [four-color 240 × 320 splash](../images/handheld-splash-240-four-
 | UNIVERSAL | 20, 233, 200, 27 | 1,378 |
 | **Total** | | **5,744 B (5.6 KiB)** |
 
-Keep the existing timed or first-fresh-press dismissal to Activities and consume the dismissing press. Match the navy fill to the decoded matte. The measured glyphs, stacked captions, and Climate placeholder already fill the original **458,752-byte** DSP extent in combination. Read-only inbound state, the fuller TV panel, exact icon assets, and the approved splash need their combined linked size checked against verified storage. The splash and full icon assets alone total **7,388 B**, before code, alignment, and LVGL object RAM. [Measured firmware probes](handheld-native-visual-slice.md#offline-screen-builds) · [Verified crop packing](handheld-asset-budget.md#compact-splash-packing)
+Keep the existing timed or first-fresh-press dismissal to Activities and consume the dismissing press. Match the navy fill to the decoded matte. The measured glyphs, stacked captions, and Climate placeholder already fill the original **458,752-byte** DSP extent in combination. Read-only inbound state, the fuller TV panel, exact icon assets, and the approved splash need their combined linked size checked against verified storage. The splash and full icon assets alone total **7,388 B**, before code, alignment, and LVGL object RAM. [Verified crop packing](handheld-asset-budget.md#compact-splash-packing)
 
 Before a physical test, verify the final title and longest labels, palette conversion, exactly one focus indicator, TV key alignment, Climate missing/fresh/stale rendering, and the existing navigation and TV packet fixtures. Confirm the splash crops reconstruct the approved source at their exact positions. Save a native-size reference capture for each screen to compare with the actual LCD.
 

@@ -27,7 +27,7 @@ GND      DSP_RX   DSP_TX   3V3
 APT_TX   APT_RX   BLE_TX   BLE_RX
 ```
 
-A battery-powered remote yielded these DSP messages after a Down press with a receive-only connection at 115200 baud, 8N1. A separate receive-only capture on BLE_TX yielded four repetitions of `freqchip` followed by binary data after reconnecting the battery. APT and the programming interface remain unverified.
+A battery-powered remote yielded these DSP messages after a Down press with a receive-only connection at 115200 baud, 8N1. An earlier stock v4.6 receive-only capture on `BLE_TX` yielded four repetitions of `freqchip` followed by binary data after reconnecting the battery. The v4.8 trials below did not reproduce that greeting. APT and the programming interface remain unverified.
 
 ```text
 BOOT: start up.
@@ -37,7 +37,7 @@ DSP basic function start running.
 
 ### V06 bench wiring
 
-Use the labeled eight-hole header for these signals. With the **battery side facing you**, USB-C on the left and the IR end on the right, the square `BLE_RX` pad is at the upper right. [Full battery-side photo](../images/component-side.jpg) · [Header close-up from the button side](../images/serial-header.jpg)
+Use the labeled eight-hole J4 header for these signals. With the **battery side facing you**, USB-C on the left and the IR end on the right, the square `BLE_RX` pad is at the upper right (red arrow). `BLE_TX` is immediately to its left (blue arrow), `DSP_TX` is directly below `BLE_TX`, and `GND` is at the lower left. U5 is the large square FR5086D near the IR end, above U6. The J4 holes were accessible with the bench equipment and the U5 package contacts were too small for the probes. In the annotated photo, `GPIO33 (TX)` shows the intended signal direction for a two-way test. The passive checks used GPIO33 as a high-impedance input.  · [Header close-up from the button side](../images/serial-header.jpg) · [U5 close-up](../images/processor-and-flash.jpg)
 
 ```text
 APT_TX   APT_RX   BLE_TX   BLE_RX
@@ -46,13 +46,19 @@ GND      DSP_RX   DSP_TX   3V3
 
 | SwitchBot pad | Connection used |
 | --- | --- |
-| `DSP_TX` | ESP32 `GPIO16` in the original receive-only sketch. For the successful 115200 8N1 captures, move this lead to the old ESP8266 board pin marked `TX`. On that specific board `TX` goes to the onboard CP2102 receiver with ESP8266 `EN` held low. |
-| `BLE_TX` | ESP32 `GPIO32` during the earlier diagnostic. The ESP8266's CP2102 also listened here as a separate trial, before it was moved to `DSP_TX`. |
-| `BLE_RX` | ESP32 `GPIO33`, configured as a high-impedance input for the voltage and receive-only checks. Leave this pad open for DSP logging. |
+| `DSP_TX` | ESP32 `GPIO16` in the original receive-only sketch. The successful 115200 8N1 capture used the existing `DSP_TX` lead at the old ESP8266 board pin marked `TX`, with ESP8266 `EN` held low. On that specific board the marked `TX` goes to its onboard CP2102 receiver. |
+| `BLE_TX` | ESP32 `GPIO32` during the earlier diagnostic. In a separate trial the ESP8266's CP2102 listened here before its lead was moved to `DSP_TX`. Only one signal was connected to that CP2102 receive pin at a time. |
+| `BLE_RX` | ESP32 `GPIO33`, configured as a high-impedance input for the voltage and receive-only checks. For DSP-only logging this pad needs no connection. |
 | `GND` | Common ground between the remote and whichever receiver is in use. |
 | `DSP_RX`, `APT_RX`, `APT_TX`, `3V3` | Open during receive-only logging. The remote runs on its battery and the ESP board takes power from USB. |
 
-The BLE checks measured approximately 5 mV on `BLE_RX` and 3.36 V on `BLE_TX` with the board powered. With power off, GND had continuity to ESP32 GND and neither BLE signal produced a continuity beep to ground. These checks leave the routes to the tiny U5 package pads unconfirmed. The v4.8 BLE captures on both receivers yielded no repeatable `freqchip` greeting and no completed MCU downloader handshake. For DSP logging, a plain recessed Reset with KATA released, followed by Down to wake the screen, reproduced the startup trace with the battery connected. [Verified DSP receive setup and markers](../firmware/dsp-v48-uart/README.md)
+GPIO32 and GPIO33 were chosen so the existing ESP32 U6 SPI leads and GPIO16 DSP lead could stay connected. `BLE_RX` and `BLE_TX` refer to the **remote's** signal names. The ESP32 already used its USB bridge for the capture sketch. The old ESP8266 supplied a separate direct receiver with its processor held in reset. Both ESP boards took power over USB and shared the battery-powered remote's ground.
+
+The BLE checks measured approximately **5 mV on `BLE_RX`** and **3.36 V on `BLE_TX`** with the board powered. The earlier 25–35 mV report had no identified pad. With power off, GND had continuity to ESP32 GND and neither BLE signal produced a continuity beep to ground. Continuity from header `BLE_RX` to candidate U5 pin 17 (PB6) and `BLE_TX` to candidate pin 16 (PB7) remains unmeasured. `DSP_RX` was not qualified as a programming input.
+
+On stock v4.8, the ESP32 and the ESP8266's CP2102 both saw isolated `00` bytes during the BLE reset trials. The leads were soldered to the pads before the repeat capture, which did not reproduce the old greeting. The final CP2102 battery reconnect trial recorded two `00` bytes after the initial baseline byte and no `freqchip` greeting. Several earlier DSP captures had uncertain `DSP_RX`/`DSP_TX` placement or no bytes after wake. The later, confirmed receive setup below supplies the positive control. The two-way MCU downloader handshake and restore remain unverified.
+
+On the confirmed `DSP_TX` setup, recessed Reset with KATA released, followed by Down to wake the screen, reproduced the 78-byte startup trace with the battery connected. The screen showed **No Devices / Set up in the app**, and normal Bluetooth reported v4.8. The trace confirms DSP loader output and the screen confirms normal UI output. Use this sequence for routine DSP logging to avoid disturbing the fragile battery leads. [Verified DSP receive setup and markers](../firmware/dsp-v48-uart/README.md) · [ARM recovery limits](arm-v48-climate-decision.md#the-recovery-decision)
 
 ## Reading U6
 

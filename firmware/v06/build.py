@@ -47,12 +47,13 @@ def vectors(sdk, dest):
         lines.extend([".weak "+name,".thumb_func",name+":","b ."])
     dest.write_text("\n".join(lines)+"\n")
 
-def build(sdk, out, tmp, smoke):
+def build(sdk, out, tmp, smoke, *, application=None, vendor_sources=(), extra_includes=(),
+          extra_objects=(), emit_binary=True):
     comp=sdk/"components"
     for name in ("type_lib.h","pskeys.h"):
         header=(comp/"btdm/include"/name).read_text(encoding="latin-1")
         (tmp/name).write_text(re.sub(r"__packed\s+struct", "struct __attribute__((packed))",header))
-    includes=[tmp,HERE/"port", HERE, comp/"btdm/include", comp/"driver/include",
+    includes=[tmp,*extra_includes,HERE/"port", HERE, comp/"btdm/include", comp/"driver/include",
               comp/"modules/os", comp/"modules/platform/include", comp/"modules/common/api",
               comp/"modules/aes/api"]
     flags=["--target=arm-none-eabi","-mcpu=cortex-m3","-mthumb","-mfloat-abi=soft",
@@ -65,11 +66,15 @@ def build(sdk, out, tmp, smoke):
         warn=["-w"] if vendor else ["-Wall","-Wextra","-Werror"]
         run([tool("clang"),*flags,*warn,"-c",src,"-o",obj])
         objs.append(obj)
-    for name in ("remote","keys","display","board","peripheral","platform"):
-        compile_file(HERE/(name+".c"))
+    if application is None:
+        application=[HERE/(name+".c") for name in ("remote","keys","display","board","peripheral","platform")]
+    for source in application:
+        compile_file(source)
     for name in ("driver_syscntl","driver_gpio","driver_pmu","driver_uart","driver_ipc"):
         compile_file(comp/"driver"/(name+".c"),True)
     compile_file(comp/"modules/platform/src/hardfault.c",True)
+    for source in vendor_sources:
+        compile_file(source,True)
     vec=tmp/"vectors.S"
     vectors(sdk,vec)
     compile_file(vec)
@@ -95,8 +100,9 @@ def build(sdk, out, tmp, smoke):
     out.mkdir(parents=True, exist_ok=True)
     elf=out/"v06-menu.elf"
     run([tool("ld.lld"),"--gc-sections","--error-limit=40","-T",HERE/"fr5080.ld","-T",syms,
-         *objs,lib,"-Map="+str(out/"v06-menu.map"),"-o",elf])
-    run([tool("llvm-objcopy"),"-O","binary",elf,out/"ARM.bin"])
+         *objs,*extra_objects,lib,"-Map="+str(out/"v06-menu.map"),"-o",elf])
+    if emit_binary:
+        run([tool("llvm-objcopy"),"-O","binary",elf,out/"ARM.bin"])
     if smoke:
         for name in ("smoke", "qemu-test"):
             compile_file(HERE/"tests"/(name+".c"))
@@ -108,7 +114,8 @@ def build(sdk, out, tmp, smoke):
                         "-display","none","-serial","none","-monitor","none",
                         "-semihosting-config","enable=on,target=native","-kernel",fixture],
                        check=True,timeout=30)
-    print("ARM.bin",hashlib.sha256((out/"ARM.bin").read_bytes()).hexdigest(),flush=True)
+    if emit_binary:
+        print("ARM.bin",hashlib.sha256((out/"ARM.bin").read_bytes()).hexdigest(),flush=True)
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)

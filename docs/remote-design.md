@@ -1,30 +1,16 @@
 # Home Assistant activity remote
 
-Home Assistant owns activities, menus, and button mappings. The replacement firmware renders a title and optional status text. The editor preview places up to four shortcut labels inside the display, directly above their physical keys. The current ARM build is a bench prototype for screen rendering, local input, and Bluetooth. Handheld IR and power management remain work in progress. [Firmware status](../firmware/v06/README.md)
+The [Home Assistant setup](../README.md#set-up-home-assistant-for-development) covers the stock-ARM handheld bench profile and Menu Builder. This page documents the separate replacement-ARM URM1 prototype and its MQTT simulator.
 
-## Set up the menu editor
+## Legacy editor and preview
 
-1. Copy the repo’s `custom_components/ununiversal_remote` folder into your Home Assistant config directory under `custom_components`, then restart Home Assistant.
-2. In **Settings → Devices & services**, add **Almost Universal**. Give your remote an ID such as `living_room`. Use this ID in the MQTT client too.
-3. Open **Remote Menus** in the sidebar. **Home** displays **TV**, **Lights**, and **Temp** above soft keys A, B, and C. The fourth slot is blank. Each key opens its own activity screen, where soft key D shows **Back** and returns to Home. Device actions start unassigned.
-4. Try the draft in **Remote preview**, then save it. The preview follows navigation and shows the action that would run. Saved menus are kept in Home Assistant and restored on restart.
+With an URM1 or MQTT-only profile, the default Home screen has TV, Lights, and Temp shortcuts. Open **Remote Menus**, assign an action, and use **Remote preview** to simulate it. The preview reports the action and navigation outcome. Saved menus persist in Home Assistant across restarts.
 
-Any binding can open a screen, run an action, or do both. The action choices include toggling a light or switch, running a Home Assistant script, activating a scene, or adjusting a thermostat. Bluetooth actions run in Home Assistant. Use a Home Assistant script for IR through an HA-managed blaster, or use the named IR command for the legacy MQTT simulator. A script can coordinate several devices.
-
-<details>
-<summary>See the Remote Menus editor and four-key preview</summary>
-
-![Remote Menus editor with TV, Lights, and Temp assigned to the first three soft keys](../images/remote-menus-preview.jpg)
-
-</details>
-
-On **Temp**, choose a thermostat before assigning temperature actions. You can map Channel to the heat target and Volume to the cool target. In heat/cool mode both targets are sent together. The display shows the state that the thermostat reports back, and each queued adjustment reads the confirmed state. In a single heat or cool mode, only the matching keys change its setpoint.
+A binding can open a screen, run an action, or do both. Use a script or scene to coordinate multiple devices. On Temp, choose a thermostat before assigning temperature actions. In heat/cool mode, paired setpoints are sent together and queued steps use confirmed thermostat readings.
 
 ## Preview the approved handheld menu
 
-Open the [offline handheld draft](../tools/handheld-menu-preview.html) from the checked-out repository, or use **Handheld draft** in a development copy of Remote Menus with the standard profile. The editor starts with the [approved Activities and TV layout](handheld-menu-spec.md). Edit titles, tile destinations, and Home Assistant targets. TV keys can use a Home Assistant script per command. Leave a TV shortcut label empty to hide its caption. **Download draft** saves these settings as a `handheld-draft-v1` JSON file.
-
-In Menu mode, the physical Back key restores the last screen and its focus. In TV mode, physical Back and Home preview TV commands, and D returns locally with or without the simulated link. The preview uses sample states. Draft JSON is for design review and firmware handoff. Saved remote menus, URM1 export, and the stock bench entry use their existing profiles.
+The [standalone handheld preview](../tools/handheld-menu-preview.html) demonstrates the original Activities and TV design. For the current editor, use **Remote Menus → Menu Builder**. [Editor workflow](handheld-menu-draft-v1.md#home-assistant-editor)
 
 ## Connect a Bluetooth handheld
 
@@ -45,6 +31,10 @@ The service UUID is `13f70001-7e61-4c69-9a28-9d39a8d01001`. Replace `0001` with 
 - **Input** is `<IHBb`: source screen before navigation, control ID (1–19 are the firmware key profile indices plus one, 20 is the wheel), kind (1 press, 2 release, 3 hold, 4 repeat, 5 turn, 6 item activation), and signed wheel steps. The HA event `ununiversal_remote_input` exposes these as `screen_id`, `control_id`, `button_id`, `kind`, and `wheel_steps` along with `remote_id`. Disconnected input stays local.
 - **Status** is `<BB8sI`: version 1, active flag, revision, and current screen index. The central verifies status before accepting input after a connection or saved-menu change.
 - **Control** begins with opcode `01` + revision and u16 total size, followed by `02` + u16 byte offset and data chunks, then `03` to commit. `04` + revision activates the session on every connection or menu change. `05` + u32 current screen index + u8 byte offset sends live thermostat text in UTF-8 segments. Offset zero replaces the current live text.
+
+## Proposed shared handheld event format
+
+The future event format preserves IDs for placed pages and controls and uses a session and sequence to identify each event. Home Assistant ties a state reply to a particular visit of a page. The same logical fields are planned for Bluetooth and a future MQTT adapter. [Handheld event and state protocol plan](handheld-event-protocol-plan.md)
 
 ## MQTT and the simulator
 
@@ -77,9 +67,9 @@ Run the regression tests from the repository root. The Home Assistant tests used
 ```sh
 python3.14 -m venv .venv
 source .venv/bin/activate
-python -m pip install 'homeassistant==2026.11.2'
+python -m pip install 'homeassistant==2026.11.2' 'paho-mqtt==2.1.0' 'aiousbwatcher==1.1.2' 'serialx==1.15.1' 'dbus-fast==5.0.22' 'aiohasupervisor==0.8.1'
 python -m unittest discover -s tests -v
 python -m unittest -v test_worws_ota
 ```
 
-The stock-ARM Office bindings passed an initial hardware test. Repeat the key checks after a firmware update or reconnect. Measure button-to-display latency on the handheld, aiming for under 150 ms at the 95th percentile while connected. Measure the first press after sleep separately. [November 20 hardware results](progress-2026-11-20.md#verified-on-the-v06-spare)
+The stock-ARM Office bindings passed an initial hardware test. Repeat the key checks after a firmware update or reconnect. Measure button-to-display latency on the handheld, aiming for under 150 ms at the 95th percentile while connected. Measure the first press after sleep separately. [November 20 hardware results](first-hardware-milestone.md#current-evidence)
