@@ -167,12 +167,11 @@ async def main():
                      "draft_template", "draft_test_mode", "draft_test_press")}
         handlers["get"] = integration.get_menu
         handlers["save"] = integration.save_menu
+        handlers["preview"] = integration.preview
 
         async def dispatch(request):
             payload = await request.json()
             command = payload.pop("type").removeprefix(f"{DOMAIN}/")
-            if "readout" in faults and command == "draft_preview" and "readouts" in payload:
-                return web.json_response({"error": "fixture_offline", "message": "Fixture readouts unavailable."})
             if "template" in faults and command == "draft_template":
                 return web.json_response({"error": "fixture_offline", "message": "Fixture template unavailable."})
             response = asyncio.get_running_loop().create_future()
@@ -230,7 +229,7 @@ async def main():
         app.router.add_get("/", index)
         app.router.add_get("/fixture/states", states)
         app.router.add_get("/fixture/calls", observed_calls)
-        app.router.add_post("/fixture/{fault:readout|template}-fault/{state:on|off}", simulate_fault)
+        app.router.add_post("/fixture/{fault:template}-fault/{state:on|off}", simulate_fault)
         app.router.add_post("/fixture/handheld/{case:disconnected|needs-enable|ready}", simulate_handheld)
         app.router.add_post("/fixture/ws", dispatch)
         app.router.add_static("/ununiversal_remote/", Path(integration.__file__).parent)

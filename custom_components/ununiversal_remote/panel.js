@@ -220,10 +220,6 @@ class AlmostUniversalPanel extends HTMLElement {
       this.started = true;
       this.load();
     }
-    if (this.menu && previous) {
-      const climate = this.menu.screens[this.previewId]?.climate;
-      if (climate && previous.states[climate] !== hass.states[climate]) this.refreshPreview();
-    }
     if (previous && !this.$("#builder-workspace").hidden) {
       const builder = this.$("#builder-workspace").firstChild?.portable;
       const reconnected = previous.connected === false && hass.connected !== false;
@@ -231,7 +227,6 @@ class AlmostUniversalPanel extends HTMLElement {
       if (connectionChanged) builder?.resetLive();
       builder?.setOffline(hass.connected === false);
       if (reconnected || connectionChanged) builder?.refreshHandheldStatus();
-      builder?.refresh(reconnected ? undefined : previous.states, hass.states);
     }
   }
 
@@ -319,7 +314,7 @@ class AlmostUniversalPanel extends HTMLElement {
   }
 
   async mountHandheldDraft(configuration) {
-    await import("/ununiversal_remote/handheld-draft.js?v=0.1.19");
+    await import("/ununiversal_remote/handheld-draft.js?v=0.1.20");
     const draft = element("almost-universal-handheld-draft");
     if (configuration) {
       draft.configureMatched(
@@ -346,7 +341,6 @@ class AlmostUniversalPanel extends HTMLElement {
     if (open) {
       if (entering) draft?.$('[data-workspace][aria-pressed="true"]')?.focus({ preventScroll: true });
       draft?.portable.setOffline(this.ha.connected === false);
-      draft?.portable.refresh();
     } else draft?.portable.disarm();
   }
 
@@ -364,7 +358,7 @@ class AlmostUniversalPanel extends HTMLElement {
     status.textContent = "Loading draft…";
     try {
       const [{ MenuBuilder }, saved] = await Promise.all([
-        import("/ununiversal_remote/menu-builder.js?v=0.1.19"), this.call("draft_get"),
+        import("/ununiversal_remote/menu-builder.js?v=0.1.20"), this.call("draft_get"),
       ]);
       const element_ = element("almost-universal-handheld-draft");
       element_.portable = new MenuBuilder(element_, (action, data) => this.call(action, data), () => this.ha.states, saved);
@@ -626,18 +620,15 @@ class AlmostUniversalPanel extends HTMLElement {
   refreshPreview() {
     const draft = this.menu.screens[this.previewId];
     if (!draft) return;
-    clearTimeout(this.previewTimer);
     ++this.previewRequest;
     this.renderPreview({
       title: draft.title,
       text: draft.text,
       buttons: Object.fromEntries(SHORTCUTS.map(key => [key, draft.buttons[key]?.label])),
     });
-    if (draft.climate) this.previewTimer = setTimeout(() => this.runPreview(), 160);
   }
 
   async runPreview(button) {
-    clearTimeout(this.previewTimer);
     const request = ++this.previewRequest;
     const effect = this.$("#effect");
     const from = this.previewId;

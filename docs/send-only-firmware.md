@@ -1,12 +1,14 @@
-# Almost Universal 0.1.19 send-only firmware
+# Almost Universal 0.1.20 send-only firmware
 
 **W4600000 REV V06 with stock v4.8 ARM.** Use the fixed-profile DSP and select **Almost Universal · Stock ARM v4.8** (`stock_v48_handheld`) in Home Assistant. The DSP handles navigation locally and sends button events to Home Assistant, where bindings run actions. The integration subscribes to stock Bluetooth notifications and uses the stock firmware-version query. The handset has fixed captions and a Climate placeholder. Home Assistant sends no live values, images, settings or menus to the handset in this profile.
 
 ## Tested firmware and profile
 
+The 0.1.20 release uses the same DSP bytes as 0.1.19. A handset already running the fixed 0.1.19 DSP can pair directly with Home Assistant integration 0.1.20.
+
 The fixed profile uses the exact **Office Controls** image staged with integration `0.1.19-beta.1`. Its screens and captions use generic device names, and its source has no user-specific bindings. The supervised transfer writes only `DSP.bin` at offset zero and verifies CRC acknowledgement `00 14 04 00`. Earlier physical tests exercised the light and fan toggles, blind and curtain controls, and Watch TV volume and mute. The exact fixed profile still needs a separate passive KATA regression. [Hardware evidence](first-hardware-milestone.md#current-evidence)
 
-A later authored DSP passed a supervised transfer, passive KATA check and a subset of physical action tests with a privately paired layout and action map. The 0.1.19 release uses the reproducible fixed profile. Menu Builder drafts, previews and exports remain in Home Assistant or in downloaded files. Use the fixed DSP ZIP for handset installation.
+A later authored DSP passed a supervised transfer, passive KATA check and a subset of physical action tests with a privately paired layout and action map. The 0.1.20 release uses the reproducible fixed profile. Menu Builder drafts, previews and exports remain in Home Assistant or in downloaded files. Use the fixed DSP ZIP for handset installation.
 
 | On the handset | Command | Example binding in Home Assistant |
 | --- | --- | --- |
@@ -74,4 +76,4 @@ The preflight verifies the full stock rollback ZIP, both pinned DSP archives and
 
 The supervised DSP-only run used a live stock v4.8 session above 20% battery. It matched a previously associated normal UUID, manufacturer data and distinct recovery UUID on the same Mac. It received the exact stock app-handoff ACK, closed normal GATT, observed a fresh matching recovery advertisement with KATA released, checked the DSP destination and final CRC, and checked the visible result. Those checks used a known, physically supervised V06 spare and a previously rehearsed full stock restore. To qualify a self-install path, repeat the workflow from an empty supported V06 using only released source. Verify that a new operator can establish the normal/recovery identity pair before writing, that timeout or ambiguous recovery never starts an erase, and that a failed first DSP boot can return to full working stock. The public branch retains the existing firmware write gates. [Related physical transfer and complete restore evidence](first-hardware-milestone.md#current-evidence)
 
-On December 2, the V06 spare accepted this exact DSP, restarted automatically, and showed the Activities menu. The installed Home Assistant 0.1.17 integration reconnected. Physical action delivery with the 0.1.19 integration remains to be verified.
+On December 2, the V06 spare accepted this exact DSP as part of the 0.1.19 release, restarted automatically, and showed the Activities menu. The installed Home Assistant 0.1.17 integration reconnected. Physical action delivery with the 0.1.20 integration remains to be verified.

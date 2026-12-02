@@ -71,9 +71,6 @@ def template_page(template, choices, get_state, *, interactive=False):
         page["on_entry"] = validate_entry_action(
             {"kind": setup.domain, "target": setup.entity_id}, "On entry")
 
-    def readout(kind, label, state):
-        page["fields"][str(len(page["fields"]) + 1)] = {"kind": kind, "label": label, "target": state.entity_id}
-
     def action(key, kind, label, state):
         required = ACTION_FEATURES.get(kind)
         if not required or _supported(state, required):
@@ -81,7 +78,6 @@ def template_page(template, choices, get_state, *, interactive=False):
 
     if template == "climate":
         state = entities["climate"]
-        readout("room_temperature", "Room", state)
         modes = state.attributes.get("hvac_modes", (state.state,))
         if not isinstance(modes, (list, tuple)):
             modes = (state.state,)
@@ -89,26 +85,20 @@ def template_page(template, choices, get_state, *, interactive=False):
         ranged = "heat_cool" in modes and _supported(state, ClimateEntityFeature.TARGET_TEMPERATURE_RANGE)
         for mode, keys in (("heat", ("up", "down")), ("cool", ("right", "left"))):
             if ranged or (single and mode in modes):
-                readout(f"{mode}_target", mode.title(), state)
                 action(keys[0], f"{mode}_up", f"{mode.title()} +", state)
                 action(keys[1], f"{mode}_down", f"{mode.title()} −", state)
     elif template == "fan":
         state = entities["fan"]
-        readout("fan_power", "Power", state)
         can_on = _supported(state, FanEntityFeature.TURN_ON)
         can_off = _supported(state, FanEntityFeature.TURN_OFF)
         if can_on or can_off:
             kind, label = ("fan", "Power") if can_on and can_off else ("fan_on", "On") if can_on else ("fan_off", "Off")
             action("soft_1", kind, label, state)
         if _supported(state, FanEntityFeature.SET_SPEED):
-            readout("fan_speed", "Speed", state)
             action("soft_2", "fan_speed_down", "Speed −", state)
             action("soft_3", "fan_speed_up", "Speed +", state)
     elif template == "tv":
         state = entities["display"]
-        readout("tv_power", "Display", state)
-        if "source" in state.attributes or _supported(state, MediaPlayerEntityFeature.SELECT_SOURCE):
-            readout("tv_input", "Input", state)
         if power := entities.get("power"):
             action("soft_1", power.domain, "Power on", power)
         else:
@@ -125,20 +115,15 @@ def template_page(template, choices, get_state, *, interactive=False):
                 action("soft_3", "media_pause", "Pause", remote)
     else:
         state = entities["player"]
-        readout("now_playing", "Now playing", state)
         action("soft_1", "media_play", "Play", state)
         action("soft_2", "media_pause", "Pause", state)
-        if interactive:
-            readout("playback_state", "Playback", state)
 
     if template in ("tv", "music"):
         volume = entities.get("volume", state)
         if _supported(volume, ACTION_FEATURES["volume_up"]):
-            readout("tv_volume", "Volume", volume)
             action("volume_up", "volume_up", "Volume +", volume)
             action("volume_down", "volume_down", "Volume −", volume)
         if _supported(volume, ACTION_FEATURES["mute_toggle"]):
-            readout("tv_mute", "Mute", volume)
             action("mute", "mute_toggle", "Mute", volume)
     if not interactive:
         return page
@@ -154,11 +139,6 @@ def template_page(template, choices, get_state, *, interactive=False):
 
 
 PAGE_ICONS = {"climate": "thermometer", "fan": "fan", "tv": "tv", "music": "music-2"}
-READOUT_ICONS = {"room_temperature": "thermometer", "heat_target": "flame", "cool_target": "snowflake",
-                 "fan_power": "power", "fan_speed": "gauge", "tv_power": "tv", "tv_input": "cable",
-                 "tv_volume": "volume-2", "tv_mute": "volume-x", "now_playing": "music-2",
-                 "playback_state": "play"}
-CLIMATE_LABELS = {"room_temperature": "Room temperature", "heat_target": "Heat target", "cool_target": "Cool target"}
 CLIMATE_ACTION_LABELS = {"heat_up": "Raise heat", "heat_down": "Lower heat",
                          "cool_up": "Raise cool", "cool_down": "Lower cool"}
 ACTION_ICONS = {
@@ -178,10 +158,6 @@ def interactive_page(template, page):
     page.update(dpad="device" if template == "tv" else "cursor", layout="tiles",
                 presentation=template, icon=PAGE_ICONS[template], items=[])
     controls["soft_4"]["icon"] = "undo-2"
-    for field in page["fields"].values():
-        field["icon"] = READOUT_ICONS[field["kind"]]
-        if template == "climate":
-            field["label"] = CLIMATE_LABELS[field["kind"]]
 
     def item(control):
         page["items"].append({"id": len(page["items"]) + 1, "icon": ACTION_ICONS[control["action"]["kind"]], **control})

@@ -35,9 +35,8 @@ class TestSendOnlyInstall(unittest.IsolatedAsyncioTestCase):
                         ignore=shutil.ignore_patterns("__pycache__"))
         found = await loader.async_get_integration(self.hass, DOMAIN)
         version = found.version
-        self.assertEqual(str(version), "0.1.19")
-        self.assertGreater(version, AwesomeVersion("0.1.18"))
-        self.assertGreater(version, AwesomeVersion("0.1.19-beta.1"))
+        self.assertEqual(str(version), "0.1.20")
+        self.assertGreater(version, AwesomeVersion("0.1.19"))
         component = await found.async_get_component()
         self.assertTrue(callable(component.async_setup_entry))
 

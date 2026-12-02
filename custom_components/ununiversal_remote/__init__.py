@@ -11,10 +11,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.service import async_register_admin_service
 import voluptuous as vol
 
-from .menu import BUTTON_IDS, DOMAIN, EVENT_KINDS, resolve_press
+from .menu import BUTTON_IDS, DOMAIN, EVENT_KINDS, resolve_press, screen_payload
 from .menu_draft import (
-    DEVICE_KEYS, action_readback, compile_summary, draft_gesture, draft_page, draft_schema, preview_readouts,
-    plan_action, preview_draft, preview_item_actions, validate_and_identify, validate_draft,
+    DEVICE_KEYS, action_readback, compile_summary, draft_gesture, draft_page, draft_schema,
+    plan_action, preview_draft, validate_and_identify, validate_draft,
 )
 from .page_templates import TEMPLATES, template_page
 from .protocol import compile_menu
@@ -23,7 +23,7 @@ from .stock import STOCK_HANDHELD_MODE, STOCK_MODES
 
 PANEL = "remote-menus"
 MODULE_URL = "/ununiversal_remote/panel.js"
-EDITOR_VERSION = "0.1.19"
+EDITOR_VERSION = "0.1.20"
 DRAFT_TEST = (DOMAIN, "draft_test")
 
 
@@ -170,7 +170,7 @@ def preview(hass, connection, message):
         effect = None
         if button := message.get("button_id"):
             screen_id, effect = resolve_press(menu, screen_id, button, message["event"])
-        screen = remote.render(menu, screen_id)
+        screen = screen_payload(menu, screen_id)
     except ValueError as error:
         connection.send_error(message["id"], "invalid_menu", str(error))
         return
@@ -232,10 +232,8 @@ def draft_validate(hass, connection, message):
 @websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/draft_preview",
-    vol.Exclusive("draft", "preview_source"): dict,
-    vol.Exclusive("readouts", "preview_source"): dict,
-    vol.Optional("item_actions"): dict,
-    vol.Optional("page_id"): int,
+    vol.Required("draft"): dict,
+    vol.Required("page_id"): int,
     vol.Exclusive("button_id", "gesture"): vol.In(DEVICE_KEYS),
     vol.Exclusive("item_id", "gesture"): int,
     vol.Exclusive("entry", "gesture"): True,
@@ -245,21 +243,8 @@ def draft_preview(hass, connection, message):
     if _remote(hass, connection, message) is None:
         return
     try:
-        if "readouts" in message:
-            if message.keys() & {"page_id", "button_id", "item_id", "entry"}:
-                raise ValueError("A readout request cannot include a gesture.")
-            values = preview_readouts(message["readouts"], hass.states.get, hass.config.units.temperature_unit)
-            result = {"fields": values}
-            if "item_actions" in message:
-                result["items"] = preview_item_actions(message["item_actions"], hass.states.get,
-                                                       hass.config.units.temperature_unit)
-            connection.send_result(message["id"], result)
-            return
-        if "draft" not in message or "page_id" not in message or "item_actions" in message:
-            raise ValueError("Choose a draft page to preview.")
         draft = validate_draft(message["draft"])
         result = preview_draft(draft, message["page_id"], message.get("button_id"),
-                               hass.states.get, hass.config.units.temperature_unit,
                                test_entry=message.get("entry") is True, item_id=message.get("item_id"))
     except ValueError as error:
         connection.send_error(message["id"], "invalid_draft", str(error))

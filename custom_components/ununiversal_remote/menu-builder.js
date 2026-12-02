@@ -2,9 +2,8 @@
 
 const behaviorOf = control => control.action ? "action" : Object.hasOwn(control, "link") ? "link" : control.back ? "back" : "";
 const roleOf = page => page.dpad ?? (page.mode === "device" ? "device" : "none");
-const frame = id => ({ id, focus: null, fields: {}, values: {}, bindings: {}, plans: {}, result: "" });
+const frame = id => ({ id, focus: null, result: "" });
 const presentations = { climate: "Climate", fan: "Fan", tv: "TV / Video", music: "Music" };
-const climateReadouts = new Set(["room_temperature", "heat_target", "cool_target"]);
 const climateShortcuts = { up: "heat_up", down: "heat_down", left: "cool_down", right: "cool_up" };
 const defaultTheme = "almost-universal";
 const themeLabels = { panel: "Panel", surface: "Surface", text: "Text", muted: "Muted",
@@ -63,7 +62,6 @@ export class MenuBuilder {
     this.designerStack = [frame(draft.entry)];
     this.testStack = [frame(draft.entry)];
     this.key = this.schema.soft_keys[0];
-    this.slot = this.schema.field_ids[0];
     this.item = null;
     this.route = null;
     this.routeNotice = "";
@@ -121,7 +119,6 @@ export class MenuBuilder {
     h.$("#fields").classList.toggle("designer-fields", workspace === "page");
     h.$("#editor").textContent = { preview: "Test controls", page: "Page Designer", flow: "Flow Design" }[workspace];
     this.draw();
-    this.refresh();
   }
 
   showHandheldStatus(revision, handheld) {
@@ -129,7 +126,7 @@ export class MenuBuilder {
     this.handheld = handheld;
     const detail = this.host.$("#profile-detail");
     if (!handheld) {
-      detail.textContent = "Draft only · Handset uploads and live readouts unavailable";
+      detail.textContent = "Draft editing and offline export";
       return;
     }
     if (this.offline) {
@@ -201,7 +198,6 @@ export class MenuBuilder {
       this.draw();
       this.showSavedStatus();
       this.refreshHandheldStatus();
-      this.refresh();
     });
   }
 
@@ -215,7 +211,6 @@ export class MenuBuilder {
       this.install(draft);
       this.draw();
       this.showSavedStatus();
-      this.refresh();
     });
   }
 
@@ -263,7 +258,6 @@ export class MenuBuilder {
     this.result = "";
     this.notice(message);
     if (this.workspace !== "flow") this.host.renderPreview();
-    this.refresh();
   }
 
   themeChanged() {
@@ -304,8 +298,7 @@ export class MenuBuilder {
       if (template.presentation === "climate") {
         const target = this.entities.climate;
         const controls = [...Object.values(page.controls), ...(page.items ?? [])];
-        if (Object.values(page.fields).some(field => climateReadouts.has(field.kind) && field.target && field.target !== target)
-            || controls.some(({ action }) => /^(heat|cool)_(up|down)$/.test(action?.kind) && action.target !== target)) {
+        if (controls.some(({ action }) => /^(heat|cool)_(up|down)$/.test(action?.kind) && action.target !== target)) {
           throw new Error("This page already uses a different thermostat. Choose that thermostat or create a separate Climate page.");
         }
         const assignedPad = this.schema.dpad_keys.filter(key => behaviorOf(page.controls[key] ?? {}));
@@ -313,19 +306,10 @@ export class MenuBuilder {
           && assignedPad.every(key => climateShortcuts[key] && page.controls[key].action?.kind === climateShortcuts[key]
             && page.controls[key].action.target === target);
       }
-      const targets = new Map(Object.values(template.fields).map(field => [field.kind, field.target]));
-      if (Object.values(page.fields).some(field => field.target && targets.has(field.kind) && targets.get(field.kind) !== field.target)) {
-        throw new Error("Existing readouts use different entities. Choose their current targets or create a separate page.");
-      }
       this.upgrade(3);
       page.presentation ??= template.presentation;
       page.icon ??= template.icon;
       for (const [key, control] of Object.entries(template.controls)) page.controls[key] ??= control;
-      for (const field of Object.values(template.fields)) {
-        if (Object.values(page.fields).some(existing => existing.kind === field.kind)) continue;
-        const slot = this.schema.field_ids.find(slot => !page.fields[slot]);
-        if (slot) page.fields[slot] = field;
-      }
       let skipped = 0;
       for (const item of template.items) {
         if (page.items.some(existing => existing.action?.kind === item.action.kind)) continue;
@@ -371,7 +355,6 @@ export class MenuBuilder {
     this.selected = id;
     this.designerStack = [frame(id)];
     this.key = this.schema.soft_keys[0];
-    this.slot = this.schema.field_ids[0];
     this.item = null;
     this.epoch++;
   }
@@ -553,7 +536,6 @@ export class MenuBuilder {
     const picker = select("builder-page", pages, this.selected, id => {
       this.selectPage(Number(id));
       this.draw("builder-page");
-      this.refresh();
     });
     const title = editText(page.title, value => {
       page.title = value;
@@ -610,34 +592,7 @@ export class MenuBuilder {
       }
     }
 
-    const readouts = group("State readouts");
-    readouts.append(el("p", "Home Assistant preview only. Live values stay in Home Assistant.", { class: "muted" }));
-    const readout = page.fields[this.slot];
-    readouts.append(field("Display slot", select("builder-slot", this.schema.field_ids.map(slot => [slot, slot]), this.slot, slot => {
-      this.slot = slot;
-      this.draw("builder-slot");
-    })));
-    readouts.append(field("Readout", select("builder-readout", [["", "None"],
-      ...Object.entries(this.schema.fields).map(([id, item]) => [id, item.label])],
-    readout?.kind || "", kind => {
-      if (kind) page.fields[this.slot] = { kind, label: "", target: "" };
-      else delete page.fields[this.slot];
-      this.draw("builder-readout");
-      this.changed();
-    })));
-    if (readout) {
-      readouts.append(field("Readout label", editText(readout.label, value => {
-        readout.label = value;
-        this.changed();
-      }, { maxlength: "16" })));
-      readouts.append(field("Readout entity", entity("builder-state-entity", this.schema.fields[readout.kind].domain, readout.target, value => {
-        readout.target = value;
-        this.changed();
-      })));
-      readouts.append(this.iconPicker(tools, "readout-icon", "Readout icon", readout.icon,
-        value => setIcon(readout, value)));
-    }
-    root.replaceChildren(pageGroup, this.renderItems(tools), this.renderKeys(tools), readouts,
+    root.replaceChildren(pageGroup, this.renderItems(tools), this.renderKeys(tools),
       ...(entryGroup ? [entryGroup] : []), this.renderCreation(tools));
   }
 
@@ -671,7 +626,7 @@ export class MenuBuilder {
     if (this.template !== "blank") {
       const note = ["tv", "music"].includes(this.template)
         ? "If volume is left empty, the main device handles volume when supported."
-        : "The template adds readouts and controls supported by the selected entity.";
+        : "The template adds commands supported by the selected entity.";
       create.append(el("p", note, { class: "muted" }));
     }
     updateAdd();
@@ -680,7 +635,7 @@ export class MenuBuilder {
     if (merge) {
       merge.id = "builder-merge-template";
       actions.append(merge);
-      create.append(el("p", "Adding to the edited page fills missing controls and readouts and keeps its existing bindings.",
+      create.append(el("p", "Add missing controls while keeping the existing bindings.",
         { class: "muted" }));
     }
     create.append(actions);
@@ -994,7 +949,7 @@ export class MenuBuilder {
     const summary = el("div", undefined, { id: "flow-package", class: "builder-detail", role: "status" });
     const download = button("Export device package", () => this.exportPackage(), true);
     download.id = "flow-download";
-    packageGroup.append(summary, download, el("p", "Export for offline use. Handheld uploads and live readouts are unavailable in this release.", { class: "muted" }));
+    packageGroup.append(summary, download, el("p", "Export the layout for offline use.", { class: "muted" }));
     const toolbar = el("div", undefined, { class: "flow-toolbar" });
     toolbar.append(field("Home page", home), creation);
     const moveHelp = el("p", "Drag a card by its handle or focus the handle and use the arrow keys.",
@@ -1235,7 +1190,6 @@ export class MenuBuilder {
     if (offline) {
       this.showHandheldStatus(this.revision, this.handheld);
       this.epoch++;
-      clearTimeout(this.timer);
       this.resetLive();
       this.host.renderPreview();
     }
@@ -1259,31 +1213,15 @@ export class MenuBuilder {
     } finally {
       this.testBusy = false;
       this.host.renderPreview();
-      this.refresh();
     }
   }
 
   describeAction(action, entry = false) {
     const binding = action.label ? `${entry ? "On entry · " : ""}${action.label} · ${action.target}. ` : "";
-    const reported = action.readback == null ? "" : ` Reported state · ${action.readback}.`;
-    return `${binding}${action.message}${reported}`;
+    return `${binding}${action.message}`;
   }
 
-  itemPlan(item) {
-    if (roleOf(this.previewPage) !== "cursor") return;
-    if (this.previewPage.presentation && item?.action?.target && (this.offline || this.view.stale)) {
-      return { status: "unavailable", message: "Wait for Home Assistant to refresh this reading." };
-    }
-    const binding = this.view.bindings[item?.id];
-    if (binding && binding.kind === item.action?.kind && binding.target === item.action.target) {
-      return this.view.plans[item.id];
-    }
-    if (this.previewPage.presentation && item?.action?.target) {
-      return { status: "loading", message: "Waiting for Home Assistant." };
-    }
-  }
-
-  previewItem(el, item, focus, compact = false) {
+  previewItem(el, item, focus) {
     const label = item.label || "Untitled item";
     const cursor = roleOf(this.previewPage) === "cursor";
     const node = cursor ? el("button", undefined,
@@ -1291,157 +1229,11 @@ export class MenuBuilder {
       : el("span", undefined, { class: "tile" });
     const icon = this.icon(item.icon);
     if (icon) node.append(icon);
-    if (compact) {
-      node.classList.add("template-step");
-      node.setAttribute("aria-label", label);
-      if (!icon) node.append(el("span", item.action.kind.endsWith("_up") ? "+" : "−"));
-    } else {
-      node.append(el("span", label));
-    }
-    const plan = this.itemPlan(item);
-    if (plan && plan.status !== "preview") {
-      node.title = `${label} · ${plan.message}`;
-      node.setAttribute("aria-disabled", "true");
-    } else {
-      node.title = label;
-    }
+    node.append(el("span", label));
+    node.title = label;
     if (item === focus) node.setAttribute("aria-current", "true");
     if (cursor) node.onclick = () => this.chooseItem(item);
     return node;
-  }
-
-  previewReadings(page) {
-    return Object.entries(page.fields).map(([slot, field]) => {
-      const cached = this.view.fields[slot];
-      const ready = cached?.kind === field.kind && cached.target === field.target;
-      return { ...field, ready, value: ready ? this.view.values[slot] : null };
-    });
-  }
-
-  climateRows(page, items, readings) {
-    if (page.presentation !== "climate" || page.layout !== "tiles" || !items.length || items.length % 2) return [];
-    const rows = [];
-    for (let i = 0; i < items.length; i += 2) {
-      const pair = items.slice(i, i + 2);
-      const match = /^(heat|cool)_(up|down)$/.exec(pair[0].action?.kind);
-      if (!match) return [];
-      const mode = match[1];
-      const opposite = `${mode}_${match[2] === "up" ? "down" : "up"}`;
-      if (pair[1].action?.kind !== opposite || pair[0].action.target !== pair[1].action.target) return [];
-      const field = readings.find(field => field.kind === `${mode}_target` && field.target === pair[0].action.target);
-      if (!field || rows.some(row => row.field === field)) return [];
-      rows.push({ pair, field });
-    }
-    return rows;
-  }
-
-  templateReading(el, field, className = "", fallback) {
-    const label = field.label || this.schema.fields[field.kind].label;
-    const value = field.value ?? (field.ready ? fallback ?? "Unavailable" : "—");
-    const readout = el("div", undefined, { class: `template-reading ${className}` });
-    const caption = el("span", undefined, { class: "reading-label" });
-    const icon = this.icon(field.icon);
-    if (icon) caption.append(icon);
-    caption.append(el("span", label));
-    const valueClass = field.ready && field.value == null ? "reading-value reading-status"
-      : value.length > 28 ? "reading-value dense-reading" : "reading-value";
-    readout.append(caption, el("strong", value, { class: valueClass }));
-    return readout;
-  }
-
-  levelBar(el, reading) {
-    if (!reading?.value?.endsWith("%")) return null;
-    const percentage = Number(reading.value.slice(0, -1));
-    if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) return null;
-    return el("meter", undefined, { min: 0, max: 100, value: percentage,
-      "aria-label": reading.label, class: "template-level" });
-  }
-
-  roleRow(el, id, label, value) {
-    const row = el("p", undefined, { class: "template-role", title: `${label} · ${value}` });
-    const icon = this.icon(id);
-    if (icon) row.append(icon);
-    row.append(el("span", label), el("strong", value));
-    return row;
-  }
-
-  renderTemplateBody(body, el, page, readings, items, focus) {
-    const rendered = new Set();
-    const find = kind => readings.find(field => field.kind === kind);
-    const show = (kind, className, fallback) => {
-      const field = find(kind);
-      if (!field) return;
-      rendered.add(field);
-      body.append(this.templateReading(el, field, className, fallback));
-    };
-    const consume = (...kinds) => readings.filter(field => kinds.includes(field.kind)).forEach(field => rendered.add(field));
-    const displayValue = field => field?.value ?? (field?.ready ? "Unavailable" : "—");
-    const volume = find("tv_volume"), mute = find("tv_mute");
-    const soundLevel = volume && displayValue(volume);
-    const soundMuted = mute?.value === "Muted" ? "Muted" : "";
-    const sound = [soundLevel, soundMuted].filter(Boolean).join(" · ") || displayValue(mute);
-    let rows = [];
-    switch (page.presentation) {
-      case "climate":
-        show("room_temperature", "template-room");
-        rows = this.climateRows(page, items, readings);
-        for (const { pair, field } of rows) {
-          const layout = el("div", undefined, { class: "template-adjust" });
-          const statuses = pair.map(item => this.itemPlan(item)?.status);
-          const fallback = statuses.every(status => status === "unsupported") ? "Inactive" : "Unavailable";
-          layout.append(this.templateReading(el, field, "", fallback),
-            this.previewItem(el, pair[0], focus, true), this.previewItem(el, pair[1], focus, true));
-          rendered.add(field);
-          body.append(layout);
-        }
-        break;
-      case "fan": {
-        const speed = find("fan_speed");
-        show("fan_power", "template-room");
-        if (speed && find("fan_power")?.value === "Off" && speed.value !== "0%") {
-          speed.value = null;
-          show("fan_speed", "template-fan-speed", "—");
-        } else {
-          show("fan_speed", "template-fan-speed");
-        }
-        const level = this.levelBar(el, speed);
-        if (level) body.append(level);
-        break;
-      }
-      case "tv": {
-        const display = find("tv_power");
-        const metadata = ["now_playing", "tv_app", "tv_input"].map(find).filter(Boolean);
-        const text = metadata.find(field => field.value && (!["Off", "Standby"].includes(display?.value)
-          || field.target !== display.target));
-        if (text) body.append(this.templateReading(el, text, "template-source"));
-        else {
-          const fallback = el("div", undefined, { class: "template-tv-fallback", "aria-hidden": "true" });
-          const icon = this.icon(page.icon ?? "tv");
-          if (icon) fallback.append(icon);
-          body.append(fallback);
-        }
-        if (display) body.append(this.roleRow(el, display.icon, display.label, displayValue(display)));
-        const kinds = Object.keys(page.controls).map(key => this.keyBinding(key).action?.kind);
-        const player = roleOf(page) === "device" && this.schema.dpad_keys.some(key => page.controls[key]?.action?.kind.startsWith("remote_"))
-          ? "D-pad" : kinds.some(kind => ["media_play", "media_pause", "remote_play"].includes(kind)) ? "Playback" : "";
-        if (player) body.append(this.roleRow(el, "grid-2x2", "Player", player));
-        if (volume || mute) body.append(this.roleRow(el, volume?.icon ?? mute?.icon, volume?.label ?? mute.label, sound));
-        consume("tv_power", "tv_volume", "tv_mute", "now_playing", "tv_app", "tv_input");
-        break;
-      }
-      case "music": {
-        const state = find("playback_state")?.value;
-        show("now_playing", "template-track", state ? "No track info" : "Player unavailable");
-        if (volume || mute) body.append(this.roleRow(el, volume?.icon ?? mute?.icon, volume?.label ?? mute.label, sound));
-        const level = this.levelBar(el, volume);
-        if (level) body.append(level);
-        consume("playback_state", "tv_volume", "tv_mute");
-        break;
-      }
-    }
-    const extras = readings.filter(field => !rendered.has(field));
-    for (const field of extras) body.append(this.templateReading(el, field, "template-extra"));
-    if (!rows.length && items.length) this.renderItemGrid(body, el, page, items, focus);
   }
 
   renderItemGrid(body, el, page, items, focus) {
@@ -1456,21 +1248,6 @@ export class MenuBuilder {
     if (page.layout === "list") return 1;
     if (page.presentation === "fan" && page.items.length === 3) return 3;
     return 2;
-  }
-
-  keyUnavailable(control) {
-    if (!this.previewPage.presentation || !control.action?.target) return false;
-    const state = this.states()[control.action.target]?.state;
-    return this.offline || !state || state === "unavailable" || state === "unknown";
-  }
-
-  visibleItems() {
-    const page = this.previewPage;
-    const items = page.items ?? [];
-    const pairs = this.climateRows(page, items, this.previewReadings(page));
-    if (!pairs.length) return items;
-    return pairs.filter(row => !row.pair.every(item => this.itemPlan(item)?.status === "unsupported"))
-      .flatMap(row => row.pair);
   }
 
   renderPreview({ el, buttons, softKeys }) {
@@ -1502,30 +1279,17 @@ export class MenuBuilder {
       entry.textContent = this.testToken ? "Run On entry action" : "Simulate On entry action";
     }
     const body = h.$(".body");
-    body.classList.add("builder-readouts");
+    body.classList.add("builder-preview-body");
     body.classList.toggle("builder-template-display", Boolean(page.presentation));
-    body.dataset.presentation = page.presentation ?? "";
     const scroll = body.scrollTop;
     const title = el("h3", undefined, { class: "builder-screen-title" });
     const pageIcon = this.icon(page.icon);
     if (pageIcon) title.append(pageIcon);
     title.append(el("span", page.title || "Untitled", { class: page.title.length > 14 ? "long-screen-title" : "" }));
     body.replaceChildren(title);
-    const items = this.visibleItems();
+    const items = page.items ?? [];
     const focus = this.focusedItem();
-    const readings = this.previewReadings(page);
-    if (page.presentation) {
-      this.renderTemplateBody(body, el, page, readings, items, focus);
-    } else {
-      if (items.length) this.renderItemGrid(body, el, page, items, focus);
-      for (const field of readings) {
-        const reading = `${field.label || this.schema.fields[field.kind].label} · ${field.value ?? "Unavailable"}`;
-        const entry = el("p", reading, { class: "readout", title: reading });
-        const icon = this.icon(field.icon);
-        if (icon) entry.prepend(icon);
-        body.append(entry);
-      }
-    }
+    if (items.length) this.renderItemGrid(body, el, page, items, focus);
     if (current?.dataset.item) body.querySelector('[aria-current="true"]')?.focus({ preventScroll: true });
     const cursorStatus = h.$("#cursor-status");
     const selected = focus ? `Selected ${focus.label || "Untitled item"}` : "";
@@ -1543,7 +1307,7 @@ export class MenuBuilder {
         if (icon) glyph.append(icon);
         label.append(glyph);
       } else if (icon) label.append(icon);
-      if (page.presentation && ((control.back && this.stack.length < 2) || this.keyUnavailable(control))) {
+      if (page.presentation && control.back && this.stack.length < 2) {
         label.classList.add("caption-disabled");
       }
       label.append(el("span", control.label));
@@ -1555,26 +1319,17 @@ export class MenuBuilder {
       button.hidden = !(softKeys.includes(key) || (this.schema.device_keys.includes(key)
         && (page.dpad || page.mode === "device" || (key === "back" && this.stack.length > 1))));
       const behavior = behaviorOf(control);
-      const unavailable = this.keyUnavailable(control);
-      button.disabled = button.hidden || unavailable || (dpad && role !== "device" ? role !== "cursor" || !focus
+      button.disabled = button.hidden || (dpad && role !== "device" ? role !== "cursor" || !focus
         : behavior === "back" ? this.stack.length < 2
           : !(behavior === "link" || control.action?.target)
             || (control.action && (this.testBusy || this.arming)));
       button.setAttribute("aria-label", control.label ? `${buttons[key]} · ${control.label}` : buttons[key]);
-      button.title = unavailable ? "Entity unavailable." : "";
     }
     h.$("#designer-reset").hidden = this.workspace !== "page" || this.stack.length === 1;
     if ((current?.dataset.key && current.disabled) || (current?.dataset.item && !focus)) {
       h.$(".handset").focus({ preventScroll: true });
     }
-    const selectedPlan = this.itemPlan(focus);
-    let feedback = selectedPlan?.status === "limit" ? "At limit" : selectedPlan?.status === "unsupported" ? "Unavailable in this mode"
-      : selectedPlan?.status === "unavailable" ? "Unavailable" : "";
-    if (this.testBusy) feedback = "Sending…";
-    else if (this.offline || this.view.stale) feedback = readings.some(field => field.value) ? "Last known" : "Readings unavailable";
-    else if (readings.some(field => !field.ready && field.target) || selectedPlan?.status === "loading") feedback = "Loading…";
-    else if (page.presentation === "climate" && !items.length && page.items.length) feedback = "Targets inactive";
-    h.$(".feedback").textContent = page.presentation ? feedback : "";
+    h.$(".feedback").textContent = this.testBusy ? "Sending…" : "";
     h.$("#binding-preview").textContent = this.result;
   }
 
@@ -1585,7 +1340,7 @@ export class MenuBuilder {
   }
 
   focusedItem() {
-    const items = this.visibleItems();
+    const items = this.previewPage.items ?? [];
     if (roleOf(this.previewPage) !== "cursor" || !items.length) return;
     const item = items.find(item => item.id === this.view.focus) ?? items[0];
     this.view.focus = item.id;
@@ -1593,7 +1348,7 @@ export class MenuBuilder {
   }
 
   moveFocus(key) {
-    const page = this.previewPage, items = this.visibleItems(), current = items.indexOf(this.focusedItem());
+    const page = this.previewPage, items = page.items ?? [], current = items.indexOf(this.focusedItem());
     const columns = this.itemColumns(page);
     const step = { up: -columns, down: columns, left: -1, right: 1 }[key];
     const index = current + step;
@@ -1624,18 +1379,11 @@ export class MenuBuilder {
     this.host.$(".body").scrollTop = 0;
     this.host.renderPreview();
     this.scrollToCursor();
-    this.refresh();
   }
 
   chooseItem(item) {
-    if (this.workspace === "flow" || this.busy || roleOf(this.previewPage) !== "cursor") return;
+    if (!item || this.workspace === "flow" || this.busy || roleOf(this.previewPage) !== "cursor") return;
     this.view.focus = item.id;
-    const plan = this.itemPlan(item);
-    if (plan && plan.status !== "preview") {
-      this.result = `${item.label} · ${plan.message}`;
-      this.host.renderPreview();
-      return;
-    }
     this.host.renderPreview();
     this.activate(item, { item_id: item.id });
   }
@@ -1683,42 +1431,6 @@ export class MenuBuilder {
       this.result = error.message || "Entry action preview unavailable.";
     }
     this.host.renderPreview();
-  }
-
-  refresh(previous, current) {
-    if (this.workspace === "flow" || this.offline) return;
-    const readouts = Object.fromEntries(Object.entries(this.previewPage.fields)
-      .filter(([, field]) => field.target)
-      .map(([slot, { kind, target }]) => [slot, { kind, target }]));
-    const activeItems = roleOf(this.previewPage) === "cursor" ? this.previewPage.items : [];
-    const itemActions = Object.fromEntries((activeItems ?? []).filter(({ action }) => action?.target
-      && (action.kind !== "input_select" || Object.hasOwn(action, "primary")))
-      .map(item => [item.id, item.action]));
-    const keys = this.previewPage.presentation
-      ? this.schema.device_keys.map(key => this.keyBinding(key).action).filter(action => action?.target) : [];
-    const bindings = [...Object.values(readouts), ...Object.values(itemActions), ...keys];
-    if (!bindings.length || (previous && !bindings.some(({ target }) => previous[target] !== current[target]))) return;
-    const epoch = this.epoch;
-    clearTimeout(this.timer);
-    this.timer = setTimeout(async () => {
-      if (epoch !== this.epoch) return;
-      const view = this.view, request = view.readoutRequest = ++this.request;
-      try {
-        const { fields: values, items: plans = {} } = await this.call("draft_preview", {
-          readouts, ...(Object.keys(itemActions).length ? { item_actions: itemActions } : {}),
-        });
-        if (epoch !== this.epoch || request !== view.readoutRequest) return;
-        view.fields = readouts;
-        view.values = values;
-        view.bindings = itemActions;
-        view.plans = plans;
-        view.stale = false;
-      } catch {
-        if (epoch !== this.epoch || request !== view.readoutRequest) return;
-        view.stale = true;
-      }
-      this.host.renderPreview();
-    }, 100);
   }
 
   async preview(gesture) {

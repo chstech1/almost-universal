@@ -40,9 +40,8 @@ class DraftEntry(unittest.IsolatedAsyncioTestCase):
         draft = draft_with_action()
         self.assertEqual(digest(draft), digest(DEFAULT_DRAFT))
         self.assertNotIn(b"on_entry", compose_layout(validate_draft(draft)))
-        state = SimpleNamespace(state="off", attributes={})
         def preview(page, key):
-            return preview_draft(validate_draft(draft), page, key, lambda _: state, "°F")
+            return preview_draft(validate_draft(draft), page, key)
         self.assertEqual(preview(1, "soft_1")["entry_action"]["target"], ACTION["target"])
         self.assertIsNone(preview(2, None)["entry_action"])
         self.assertIsNone(preview(2, "soft_4")["entry_action"])

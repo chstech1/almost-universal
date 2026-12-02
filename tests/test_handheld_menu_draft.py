@@ -19,6 +19,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.storage import Store
+from voluptuous import Invalid
 
 import custom_components.ununiversal_remote as integration
 from custom_components.ununiversal_remote.menu import DOMAIN, SAMPLE_MENU
@@ -472,11 +473,11 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
 
         route = await preview(item_id=1)
         self.assertEqual((route["link"], route["entry_action"]["target"]), (2, "script.fixture"))
-        self.assertEqual((await preview(item_id=2))["action"]["service"], "switch.toggle")
+        self.assertEqual((await preview(item_id=2))["action"]["target"], "switch.fixture")
         self.assertTrue((await preview(item_id=3))["back"])
         self.assertIsNone((await preview(button_id="ok"))["action"])
         self.assertFalse((await preview(button_id="back"))["back"])
-        self.assertEqual((await preview(button_id="back"))["action"]["data"], {"command": ["menu"]})
+        self.assertEqual((await preview(button_id="back"))["action"]["target"], "remote.fixture")
         rejected = ({"button_id": "ok"}, {"item_id": 1}, {"item_id": 99}, {"item_id": True}, {"item_id": 3})
         for press_id, gesture in enumerate(rejected, 1):
             self.assertEqual((await press(press_id, **gesture))["error"], "invalid_draft")
@@ -491,16 +492,18 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
             ("remote", "send_command", {"entity_id": "remote.fixture", "command": ["select"]}),
         ])
 
-    async def test_readout_preview_is_independent_of_incomplete_edits(self):
-        self.hass.states.async_set("fan.fixture", "on", {"percentage": 35})
-        fields = {"1": {"kind": "fan_speed", "target": "fan.fixture"}}
-        result = await self.ws("draft_preview", readouts=fields)
-        self.assertEqual(result, {"fields": {"1": "35%"}})
-        for payload in ({"readouts": fields, "item_id": 1},
-                        {"readouts": {"9": fields["1"]}}, {"readouts": {"1": {"kind": "fan_speed", "target": "script.wrong"}}}):
-            self.assertEqual((await self.ws("draft_preview", **payload))["error"], "invalid_draft")
+    async def test_saved_readouts_are_ignored_by_both_preview_endpoints(self):
+        draft = deepcopy(DEFAULT_DRAFT)
+        draft["pages"]["4"]["fields"] = {"1": field("room_temperature", "climate.example", "Room")}
+        with patch.object(type(self.hass.states), "get", side_effect=AssertionError("Preview read HA state")):
+            result = await self.ws("draft_preview", draft=draft, page_id=4)
+            self.assertNotIn("fields", result)
+            fixed = await self.ws("preview", menu=self.remote.editor_menu, screen_id="climate")
+            self.assertEqual(fixed["screen"]["text"], self.remote.editor_menu["screens"]["climate"]["text"])
+        with self.assertRaises(Invalid):
+            await self.ws("draft_preview", draft=draft, page_id=4, readouts=draft["pages"]["4"]["fields"])
         with self.assertRaises(Unauthorized):
-            await self.ws("draft_preview", user=False, readouts=fields)
+            await self.ws("draft_preview", user=False, draft=draft, page_id=4)
 
     async def test_visual_templates_choose_supported_controls_and_independent_roles(self):
         entities = {
@@ -536,7 +539,8 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
                 page = await self.ws("draft_template", template=template, entities=roles, interactive=True)
                 self.assertEqual((page["presentation"], page["dpad"]), (template, dpad))
                 self.assertEqual([item["action"]["kind"] for item in page["items"]], kinds)
-                for placement in [page, *page["items"], *page["controls"].values(), *page["fields"].values()]:
+                self.assertEqual(page["fields"], {})
+                for placement in [page, *page["items"], *page["controls"].values()]:
                     if "icon" in placement:
                         self.assertIn(placement["icon"], icons)
                 candidate = item_draft()
@@ -569,13 +573,9 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
                                        {**attrs, "target_temp_low": call.data["target_temp_low"]})
 
         self.hass.services.async_register("climate", "set_temperature", set_temperature)
-        readings = {"1": {"kind": "heat_target", "target": target}}
-        item_actions = {str(item["id"]): item["action"] for item in page["items"]}
-        initial = await self.ws("draft_preview", readouts=readings, item_actions=item_actions)
-        self.assertEqual(initial["fields"], {"1": "68°F"})
-        self.assertEqual(initial["items"]["2"]["status"], "preview")
         sim = await self.ws("draft_preview", draft=candidate, page_id=1, item_id=2)
-        self.assertEqual(sim["action"]["proposed"], 68.5)
+        self.assertEqual(sim["action"]["target"], target)
+        self.assertNotIn("proposed", sim["action"])
         self.assertEqual(calls, [])
         session = {}
         token = (await self.ws("draft_test_mode", subscriptions=session, armed=True))["token"]
@@ -586,12 +586,8 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.ws("draft_test_press", **payload, press_id=2))["status"], "limit")
         self.assertEqual(len(calls), 1)
         self.assertEqual((calls[0]["target_temp_low"], calls[0]["target_temp_high"]), (68.5, 69))
-        fresh = await self.ws("draft_preview", readouts=readings, item_actions=item_actions)
-        self.assertEqual((fresh["fields"]["1"], fresh["items"]["2"]["status"]), ("68.5°F", "limit"))
         self.hass.states.async_set(target, "unavailable", attrs)
-        lost = await self.ws("draft_preview", readouts=readings, item_actions=item_actions)
-        self.assertIsNone(lost["fields"]["1"])
-        self.assertEqual({plan["status"] for plan in lost["items"].values()}, {"unavailable"})
+        self.assertEqual(await self.ws("draft_preview", draft=candidate, page_id=1, item_id=2), sim)
         self.assertEqual(await self.remote.store.async_load(), self.base)
 
     async def test_templates_filter_features_and_keep_independent_roles(self):
@@ -620,16 +616,16 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         blank = await template("blank")
         self.assertEqual((blank["mode"], blank["controls"], blank["fields"]), ("menu", {}, {}))
         climate = await template("climate", climate="climate.range")
-        self.assertEqual([f["kind"] for f in climate["fields"].values()], ["room_temperature", "heat_target", "cool_target"])
+        self.assertEqual(climate["fields"], {})
         self.assertEqual({binding(climate, key)["kind"] for key in ("up", "down", "left", "right")},
                          {"heat_up", "heat_down", "cool_up", "cool_down"})
         heat = await template("climate", climate="climate.heat")
-        self.assertEqual(len(heat["fields"]), 2)
+        self.assertEqual(heat["fields"], {})
         self.assertNotIn("right", heat["controls"])
         basic = await template("climate", climate="climate.basic")
         self.assertEqual(basic["controls"], {"soft_4": {"label": "Back", "back": True}})
         fan = await template("fan", fan="fan.office")
-        self.assertEqual([f["kind"] for f in fan["fields"].values()], ["fan_power", "fan_speed"])
+        self.assertEqual(fan["fields"], {})
         self.assertEqual(binding(fan, "soft_3")["kind"], "fan_speed_up")
         basic = await template("fan", fan="fan.basic")
         self.assertEqual(binding(basic, "soft_1")["kind"], "fan_on")
@@ -659,7 +655,7 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         self.hass.states.async_set(fan, "on", {"supported_features": flags, "percentage": 1})
         self.assertIs(type(self.hass.states.get(fan).attributes["supported_features"]), FanEntityFeature)
         fan_page = await self.ws("draft_template", template="fan", entities={"fan": fan})
-        self.assertEqual(fan_page["fields"]["2"]["kind"], "fan_speed")
+        self.assertEqual(fan_page["fields"], {})
         self.assertEqual(fan_page["controls"]["soft_3"]["action"]["kind"], "fan_speed_up")
 
         self.hass.states.async_set("media_player.display", "on", {"device_class": "tv"})
@@ -676,8 +672,7 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
             "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE_RANGE,
         })
         climate = await self.ws("draft_template", template="climate", entities={"climate": "climate.office"})
-        self.assertEqual({field["kind"] for field in climate["fields"].values()},
-                         {"room_temperature", "heat_target", "cool_target"})
+        self.assertEqual(climate["fields"], {})
         self.hass.states.async_set("cover.office", "open", {"supported_features": CoverEntityFeature.CLOSE})
         cover = plan_action({"kind": "close_cover", "target": "cover.office"}, self.hass.states.get("cover.office"), "°F")
         self.assertEqual(cover["status"], "preview")
@@ -700,7 +695,8 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         draft = deepcopy(DEFAULT_DRAFT)
         draft["pages"]["3"] = fan_page
         simulation = await self.ws("draft_preview", draft=draft, page_id=3, button_id="soft_3")
-        self.assertEqual((simulation["action"]["status"], simulation["fields"]["2"], calls), ("preview", "1%", []))
+        self.assertEqual((simulation["action"]["status"], calls), ("preview", []))
+        self.assertNotIn("fields", simulation)
         session = {}
         token = (await self.ws("draft_test_mode", subscriptions=session, armed=True))["token"]
         for press, key, reported in [(1, "soft_3", "2%"), (2, "soft_2", "1%")]:
@@ -839,7 +835,8 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_register("input_select", "select_option", select)
         gesture = {"page_id": 2, "button_id": "soft_1"}
         preview = await self.ws("draft_preview", draft=draft, **gesture)
-        self.assertEqual(preview["action"]["data"], {"option": primary})
+        self.assertEqual(preview["action"]["target"], target)
+        self.assertNotIn("data", preview["action"])
         self.assertEqual(calls, [])
         subscriptions = {}
         token = (await self.ws("draft_test_mode", armed=True, subscriptions=subscriptions))["token"]
@@ -875,8 +872,9 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
             home = await self.ws("draft_preview", draft=draft, page_id=1, button_id="soft_4")
             fan = await self.ws("draft_preview", draft=draft, page_id=5, button_id="soft_1")
             back = await self.ws("draft_preview", draft=draft, page_id=5, button_id="soft_4")
-            self.assertEqual((home["link"], fan["fields"]["1"], back["back"]), (5, "35%", True))
-            self.assertEqual(fan["action"]["service"], "fan.toggle")
+            self.assertEqual((home["link"], back["back"]), (5, True))
+            self.assertNotIn("fields", fan)
+            self.assertEqual(fan["action"]["target"], "fan.office")
             call.assert_not_awaited()
         imported = await self.ws("draft_validate", draft=json.loads(json.dumps(draft)))
         saved = await self.ws("draft_save", draft=imported["draft"], revision=0)
@@ -935,7 +933,7 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
                 await second
         self.assertEqual((await store.load())["revision"], 1)
 
-    async def test_read_only_entities_and_per_button_tv_routing(self):
+    async def test_static_preview_and_per_button_tv_routing(self):
         raw = deepcopy(DEFAULT_DRAFT)
         raw["pages"]["2"]["controls"].update({
             "left": action("remote_left", "remote.apple_tv"),
@@ -972,7 +970,8 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         draft = validate_draft(raw)
         with patch.object(type(self.hass.services), "async_call", new_callable=AsyncMock) as call:
             observed = await self.ws("draft_preview", draft=draft, page_id=2)
-            self.assertEqual(observed["fields"], {"1": "34%", "2": "HDMI 1", "3": "Example film", "4": "WatchFree"})
+            self.assertNotIn("fields", observed)
+            self.assertNotIn("Example film", json.dumps(observed))
             self.assertNotIn("entity_picture", json.dumps(observed))
             self.assertNotIn("/api/", json.dumps(observed))
             operations = {
@@ -985,17 +984,21 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
             }
             for button, expected in operations.items():
                 effect = (await self.ws("draft_preview", draft=draft, page_id=2, button_id=button))["action"]
-                self.assertEqual((effect["service"], effect["target"], effect["data"]), expected)
+                self.assertEqual(effect["target"], expected[1])
+                self.assertNotIn("data", effect)
+                binding = draft["pages"]["2"]["controls"][button]["action"]
+                planned = plan_action(binding, states.get(effect["target"]), "°F")
+                self.assertEqual((planned["service"], planned["target"], planned["data"]), expected)
             room = await self.ws("draft_preview", draft=draft, page_id=3, button_id="soft_1")
-            self.assertEqual(room["fields"], {"1": "Off", "2": "45%"})
-            self.assertEqual(room["action"]["status"], "unsupported")
+            self.assertNotIn("fields", room)
+            self.assertEqual(room["action"]["status"], "preview")
             call.assert_not_awaited()
         states.async_set("media_player.avr", "unavailable")
         states.async_set("cover.office", "closed", {"current_position": 101})
-        self.assertIsNone(preview_draft(draft, 3, None, states.get, "°F")["fields"]["2"])
-        self.assertEqual(preview_draft(draft, 2, "volume_up", states.get, "°F")["action"]["status"], "unavailable")
+        self.assertNotIn("fields", preview_draft(draft, 3, None))
+        self.assertEqual(preview_draft(draft, 2, "volume_up")["action"]["status"], "preview")
         states.async_set("media_player.avr", "on", {"volume_level": .34, "supported_features": 4})
-        self.assertEqual(preview_draft(draft, 2, "volume_up", states.get, "°F")["action"]["status"], "preview")
+        self.assertEqual(preview_draft(draft, 2, "volume_up")["action"]["status"], "preview")
         states.async_set("fan.office", "on", {"supported_features": 32})
         fan = plan_action({"kind": "fan", "target": "fan.office"}, states.get("fan.office"), "°F")
         self.assertEqual(fan["status"], "unsupported")
@@ -1016,11 +1019,13 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         self.hass.states.async_set("climate.home", "heat_cool", attrs)
         with patch.object(type(self.hass.services), "async_call", new_callable=AsyncMock) as call:
             result = await self.ws("draft_preview", draft=draft, page_id=4, button_id="soft_1")
-            self.assertEqual(result["fields"], {"1": "66°F", "2": "68°F", "3": "70°F"})
-            self.assertEqual(result["action"]["proposed"], 68.5)
-            self.assertEqual(result["action"]["data"], {"target_temp_low": 68.5, "target_temp_high": 70})
+            self.assertNotIn("fields", result)
+            self.assertEqual(result["action"]["target"], "climate.home")
+            self.assertNotIn("proposed", result["action"])
+            expected = {"target_temp_low": 68.5, "target_temp_high": 70}
             lowered = (await self.ws("draft_preview", draft=draft, page_id=4, button_id="soft_2"))["action"]
-            self.assertEqual(lowered["proposed"], 67.5)
+            self.assertNotIn("proposed", lowered)
+            self.assertNotEqual(lowered["label"], result["action"]["label"])
             self.assertEqual(self.hass.states.get("climate.home").attributes["target_temp_low"], 68)
             call.assert_not_awaited()
         for updated, status in (({**attrs, "supported_features": 0}, "unsupported"),
@@ -1042,10 +1047,10 @@ class DraftIntegration(unittest.IsolatedAsyncioTestCase):
         with patch.object(type(self.hass.services), "async_call", new=AsyncMock(side_effect=fake_service)) as call:
             effect = asyncio.create_task(self.remote._run_effect({"kind": "heat_up", "target": "climate.home"}))
             await asyncio.wait_for(called.wait(), 1)
-            call.assert_awaited_once_with("climate", "set_temperature", result["action"]["data"],
+            call.assert_awaited_once_with("climate", "set_temperature", expected,
                                           target={"entity_id": "climate.home"}, blocking=True)
             self.hass.states.async_set("climate.home", "heat_cool", {**attrs, "current_temperature": 66.5})
             await asyncio.sleep(0)
             self.assertFalse(effect.done())
-            self.hass.states.async_set("climate.home", "heat_cool", {**attrs, **result["action"]["data"]})
+            self.hass.states.async_set("climate.home", "heat_cool", {**attrs, **expected})
             await asyncio.wait_for(effect, 1)

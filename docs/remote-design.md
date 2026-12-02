@@ -1,6 +1,6 @@
 # Home Assistant activity remote
 
-The send-only 0.1.19 release pairs a fixed-profile DSP with stock v4.8 ARM. Use Home Assistant to bind its physical controls, or use Menu Builder to design, preview and export drafts. [Send-only setup](send-only-home-assistant.md) · [Firmware compatibility](send-only-firmware.md)
+The send-only 0.1.20 release pairs a fixed-profile DSP with stock v4.8 ARM. Use Home Assistant to bind its physical controls, or use Menu Builder to design, preview and export drafts. [Send-only setup](send-only-home-assistant.md) · [Firmware compatibility](send-only-firmware.md)
 
 ## Set up the menu editor
 
@@ -18,7 +18,7 @@ Any binding can open a screen, run an action, or do both. The action choices inc
 
 </details>
 
-In the **Climate** template, choose a thermostat for the Home Assistant preview and draft actions. The fixed-profile 0.1.19 release handset shows a Climate placeholder.
+In the **Climate** template, choose a thermostat to bind the temperature adjustment commands. The fixed-profile 0.1.20 release handset shows a Climate placeholder.
 
 ## Preview the approved handheld menu
 
@@ -28,11 +28,11 @@ In Menu mode, the physical Back key restores the last screen and its focus. In T
 
 ## Connect a Bluetooth handheld
 
-Use a connectable Home Assistant Bluetooth adapter or an active ESPHome Bluetooth proxy. In **Configure**, select **Stock ARM v4.8 · Almost Universal handheld** and match the address and manufacturer identifier to the same handset. Start with one reversible action under **Fixed bindings**. [First press and reconnect check](send-only-home-assistant.md#connect-and-test-the-fixed-0119-dsp)
+Use a connectable Home Assistant Bluetooth adapter or an active ESPHome Bluetooth proxy. In **Configure**, select **Stock ARM v4.8 · Almost Universal handheld** and match the address and manufacturer identifier to the same handset. Start with one reversible action under **Fixed bindings**. [First press and reconnect check](send-only-home-assistant.md#connect-and-test-the-fixed-0120-dsp)
 
 ### Bluetooth wire contract
 
-This is the historical replacement-ARM URM1 prototype. The send-only 0.1.19 uses the [stock v4.8 event contract](../firmware/dsp-v48/PROTOCOL.md#almost-universal-handheld-staging-contract).
+This is the historical replacement-ARM URM1 prototype. The send-only 0.1.20 uses the [stock v4.8 event contract](../firmware/dsp-v48/PROTOCOL.md#almost-universal-handheld-staging-contract).
 
 The service UUID is `13f70001-7e61-4c69-9a28-9d39a8d01001`. Replace `0001` with `0002` for the control characteristic (write with response), `0003` for input notifications, and `0004` for status reads. Integers are little-endian. Home Assistant uses control writes up to 20 bytes for the minimum ATT MTU.
 

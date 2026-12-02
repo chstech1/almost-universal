@@ -48,7 +48,7 @@ For example, TV Back with timestamp `0x12345678` is `7e 00 00 00 55 52 01 01 03 
 
 The command-only fixed profile uses the same 14-byte press envelope for Lights (screen `05`), Blinds (`06`), Curtains (`07`) and Fan (`08`). Lights and Fan emit A as control `01` for Toggle. Blinds and Curtains emit A, B and C as controls `01`, `02` and `03` for Open, Close and Stop. D and hard Back return locally on these pages. Room controls, Covers, Climate and Scenes generate no action reports. Watch TV uses the controls above.
 
-Home Assistant stores fixed bindings by screen and control. It subscribes to notifications and sends the stock version query. The release's fixed DSP keeps navigation and captions local. See the [send-only 0.1.19 setup and firmware pins](../../docs/send-only-firmware.md).
+Home Assistant stores fixed bindings by screen and control. It subscribes to notifications and sends the stock version query. The release's fixed DSP keeps navigation and captions local. See the [send-only 0.1.20 setup and firmware pins](../../docs/send-only-firmware.md).
 
 ## Configuration capability
 

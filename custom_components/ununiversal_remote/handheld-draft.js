@@ -204,9 +204,7 @@
             padding: 5px; font-size: 12px; line-height: 1.2; overflow-wrap: anywhere; }
           .icon-options button[aria-pressed="true"] { border-color: var(--primary-color, #526e35);
             outline: 1px solid var(--primary-color, #526e35); outline-offset: -2px; }
-          .builder-readouts { position: relative; overflow: auto; padding-bottom: 8px !important; }
-          .builder-readouts .readout { overflow-wrap: anywhere; line-height: 1.2; margin-block-start: 6px;
-            display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+          .builder-preview-body { position: relative; overflow: auto; padding-bottom: 8px !important; }
           .handset { width: 264px; max-width: 100%; margin: auto; padding: 11px;
             border-radius: 21px; background: #e6e5dc; border: 1px solid #b5bbb0; color: #26312b; }
           .theme-library { display: grid; min-width: 0; }
@@ -232,7 +230,6 @@
           .tiles { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; margin-top: 9px; }
           .tile { background: var(--lcd-surface, #1b241f); border: 1px solid var(--lcd-line, #353e39); min-height: 49px; border-radius: 7px;
             display: flex; align-items: center; padding: 5px 7px; font-size: 13px; line-height: 1.15; overflow-wrap: anywhere; }
-          .compact .tile { min-height: 32px; }
           .tile[aria-current] { background: var(--lcd-focus, #d6ef95); border-color: var(--lcd-focus, #d6ef95); color: var(--lcd-on-focus, #1a2415); font-weight: 650; }
           .readout { font-size: 13px; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
           .feedback { color: var(--lcd-text, #f2f3eb); margin-inline: 14px; font-size: 11px; align-self: center; white-space: nowrap; }
@@ -255,7 +252,6 @@
           .handset .builder-items button[aria-current] { background: var(--lcd-focus, #d6ef95); border-color: var(--lcd-focus, #d6ef95); color: var(--lcd-on-focus, #1a2415); }
           .builder-screen-title { display: flex; align-items: center; gap: 7px; }
           .builder-screen-title .menu-icon { color: var(--lcd-focus, #d6ef95); }
-          .builder-readouts .readout .menu-icon { width: 14px; height: 14px; margin-inline-end: 5px; }
           .builder-items .tile .menu-icon { margin-inline-end: 5px; width: 15px; height: 15px; }
           .captions .caption-slot { display: flex; flex-direction: column; align-items: center; gap: 3px; width: 100%; }
           .caption-slot .menu-icon { width: 14px; height: 14px; color: var(--lcd-focus, #d6ef95); }
@@ -274,43 +270,7 @@
             max-width: 178px; margin-bottom: 28px; }
           .builder-template-display h3 span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
           .builder-template-display h3 .long-screen-title { font-size: 16px; }
-          .template-reading { min-width: 0; line-height: 1.1; overflow-wrap: anywhere; }
-          .reading-label { display: flex; gap: 4px; align-items: center; color: var(--lcd-muted, #acb5ad); font-size: 12px; }
-          .reading-label .menu-icon { width: 14px; height: 14px; }
-          .reading-value { display: block; margin-top: 2px; font-size: 14px; font-variant-numeric: tabular-nums; }
-          .template-room { min-height: 56px; border-bottom: 1px solid var(--lcd-line, #353e39); }
-          .template-room .reading-value { font-size: 30px; font-weight: 650; letter-spacing: -.025em; line-height: 1.07; }
-          .template-fan-speed .reading-value { font-size: 23px; }
-          .template-source, .template-tv-fallback { min-height: 66px; border-bottom: 1px solid var(--lcd-line, #353e39); }
-          .template-tv-fallback { display: grid; place-items: center; color: var(--lcd-muted, #acb5ad); }
-          .template-tv-fallback .menu-icon { width: 28px; height: 28px; }
-          .template-source .reading-value, .template-track .reading-value { font-size: 20px; }
-          .template-source .dense-reading, .template-track .dense-reading { font-size: 16px; }
-          .template-track .reading-value, .template-source .reading-value {
-            display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-          .template-role { min-height: 23px; display: flex; align-items: center; gap: 6px; min-width: 0;
-            font-size: 12px; color: var(--lcd-muted, #acb5ad); }
-          .template-role .menu-icon { width: 16px; height: 16px; }
-          .template-role strong { margin-inline-start: auto; color: var(--lcd-text, #f2f3eb); white-space: nowrap; overflow: hidden;
-            text-overflow: ellipsis; }
-          .template-level { width: 100%; height: 4px; min-height: 4px; display: block; appearance: none;
-            background: var(--lcd-line, #353e39); border-radius: 2px; }
-          .template-level::-webkit-meter-bar { height: 4px; background: var(--lcd-line, #353e39); border: 0; }
-          .template-level::-webkit-meter-optimum-value { background: var(--lcd-focus, #d6ef95); }
-          .builder-template-display[data-presentation="music"] { gap: 2px; }
-          [data-presentation="music"] .template-role { min-height: 19px; }
-          .template-track .dense-reading { font-size: 15px; }
-          .template-adjust { display: grid; grid-template-columns: minmax(0,1fr) 54px 54px; gap: 4px; align-items: center; }
-          .template-adjust + .template-adjust { margin-top: 5px; }
-          .template-adjust .reading-value { font-size: 19px; }
-          .template-adjust .reading-value.reading-status { font-size: 14px; }
-          .handset .template-adjust .template-step { display: grid; place-items: center; min-height: 44px; width: 54px;
-            border-radius: 5px; background: var(--lcd-surface, #1a211e); border-color: var(--lcd-line, #536057); color: var(--lcd-text, #f2f3eb); font-size: 19px; }
-          .template-step .menu-icon { width: 20px; height: 20px; }
-          .handset .template-adjust .template-step[aria-current] { background: var(--lcd-focus, #d6ef95); color: var(--lcd-on-focus, #1a2415); border-color: var(--lcd-focus, #d6ef95); }
-          .handset .builder-readouts .tile[aria-disabled="true"] { background: var(--lcd-surface, #232b27); color: var(--lcd-muted, #a3ada3); }
-          .handset .builder-readouts .tile[aria-disabled="true"][aria-current] { outline: 2px solid var(--lcd-focus, #d6ef95); outline-offset: -2px; }
-          .handset .builder-readouts .tile:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+          .handset .builder-preview-body .tile:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
           .builder-template-display .builder-items { margin-top: 1px; gap: 4px; }
           .template-items-three { grid-template-columns: repeat(3,minmax(0,1fr)); }
           .template-items-three .tile { flex-direction: column; justify-content: center; gap: 3px; text-align: center; }
@@ -335,7 +295,7 @@
         </style>
         <div class="draft-layout">
           <header>
-            <div><h1>Handheld draft</h1><p class="muted" id="profile-detail">Preview uses sample device states. Download the draft to keep your bindings.</p></div>
+            <div><h1>Handheld draft</h1><p class="muted" id="profile-detail">Preview the menu and key assignments. Download the draft to keep your bindings.</p></div>
             <button type="button" id="download">Download draft</button>
             <button type="button" id="save-bindings" hidden disabled>Save bindings</button>
             <div class="builder-toolbar" hidden>
@@ -582,16 +542,6 @@
       return item.label;
     }
 
-    readout() {
-      if (this.matched) return this.view.id === "climate" ? "Temperature unavailable" : "";
-      const lastKnown = this.online ? "" : " · Last known";
-      if (this.view.id === "lights") return this.values.light + lastKnown;
-      if (this.view.id === "blinds") return this.values.cover + lastKnown;
-      if (this.view.id !== "climate") return "";
-      return ["Room 72°F", ...["heat", "cool"].filter(key => this.thermostatMode !== (key === "heat" ? "cool" : "heat"))
-        .map(key => `${key === "heat" ? "Heat" : "Cool"} ${this.values[key]}°F`)].join(" · ") + lastKnown;
-    }
-
     renderPreview() {
       if (this.portable) return this.portable.renderPreview({ el, buttons, softKeys });
       const screen = this.screen;
@@ -604,15 +554,13 @@
       status.textContent = this.online ? "HA linked" : "HA offline";
       status.classList.toggle("warning", !this.online);
       body.replaceChildren(el("h3", screen.title || "Untitled"), el("p", device ? (tv ? "TV mode" : "Device mode") : "Menu mode", { class: "context" }));
-      const readout = this.readout();
-      if (readout) body.append(el("p", readout, { class: "readout" }));
       if (tv) body.append(el("p", "Direction pad, channel and volume", { class: "readout" }));
       let items = [];
       if (!device) {
         items = this.items();
         this.view.focus = Math.max(0, Math.min(this.view.focus, items.length - 1));
         if (items.length) {
-          const grid = el("div", undefined, { class: readout ? "tiles compact" : "tiles", role: "list" });
+          const grid = el("div", undefined, { class: "tiles", role: "list" });
           items.forEach((item, i) => {
             const tile = el("div", this.tileLabel(item), { class: "tile", role: "listitem" });
             if (i === this.view.focus) tile.setAttribute("aria-current", "true");
@@ -622,8 +570,6 @@
           if (this.matched && !items.some(item => this.draft.screens[item.link])) {
             body.append(el("p", "Set up in Home Assistant", { class: "readout" }));
           }
-        } else if (!readout) {
-          body.append(el("p", "Set up in Home Assistant", { class: "readout" }));
         }
       }
       const feedback = this.$(".feedback");

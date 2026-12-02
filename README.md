@@ -4,9 +4,9 @@
 
 We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth.
 
-## Send-only 0.1.19
+## Send-only 0.1.20
 
-The 0.1.19 firmware and Home Assistant integration target the **W4600000 REV V06** with stock **v4.8 ARM and resources** and the matching command-only display firmware. The handset sends button events over Bluetooth and Home Assistant runs the assigned actions. The ARM retains stock KATA recovery and the stock updater.
+The 0.1.20 firmware and Home Assistant integration target the **W4600000 REV V06** with stock **v4.8 ARM and resources** and the matching command-only display firmware. The handset sends button events over Bluetooth and Home Assistant runs the assigned actions. The ARM retains stock KATA recovery and the stock updater.
 
 Home Assistant can edit and preview draft menus and run explicitly enabled test actions. Draft exports are files. Live device status, artwork and menu delivery to the handset are part of separate read/write development.
 
@@ -46,7 +46,7 @@ Copy `custom_components/ununiversal_remote` into your Home Assistant config dire
 
 Home Assistant can use an existing Bluetooth adapter or active proxy. Select the profile that matches the installed DSP. This release uses direct Bluetooth with MQTT off. [Stock handheld setup](docs/stock-handheld-ha.md)
 
-Choose **v0.1.19** when installing this integration through HACS. The installation guide also covers a manual setup. [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
+Choose **v0.1.20** when installing this integration through HACS. The installation guide also covers a manual setup. [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
 
 ## Explore the project
 

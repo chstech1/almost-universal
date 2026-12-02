@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.20
+
+- The send-only Home Assistant preview shows menu navigation and command assignments. It no longer displays live temperatures, playback metadata, power, position, volume, or other entity values.
+- Page templates add commands. The editor keeps legacy readout definitions in saved drafts for compatibility.
+- The handset uses the same fixed DSP image as 0.1.19. Existing 0.1.19 handsets can use the new integration directly.
+
 ## 0.1.19
 
 ### Send-only Home Assistant integration and DSP firmware

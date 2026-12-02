@@ -646,45 +646,28 @@ def draft_gesture(page, button=None, item_id=None):
     return page["controls"].get(button, {"back": True} if button == "back" and "mode" in page else {})
 
 
-def preview_readouts(fields, get_state, unit):
-    _record(fields, FIELD_IDS, "Readouts")
-    domains = {kind: domain for kind, (domain, _) in FIELD_TYPES.items()}
-    values = {}
-    for slot, value in fields.items():
-        field = _binding(value, domains, f"Readout {slot}")
-        values[slot] = field_value(field["kind"], get_state(field["target"]), unit)
-    return values
-
-
-def preview_item_actions(items, get_state, unit):
-    if len(items) > MAX_ITEMS or any(not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", key)
-                                    or int(key) > 255 for key in items):
-        raise ValueError("Choose up to eight valid item IDs to preview.")
-    result = {}
-    for id_, raw in items.items():
-        action = _binding(raw, ACTION_DOMAINS, f"Item {id_}")
-        plan = plan_action(action, get_state(action["target"]), unit)
-        result[id_] = {key: plan[key] for key in ("status", "message")}
-    return result
-
-
-def preview_draft(draft, page_id, button, get_state, unit, *, test_entry=False, item_id=None):
-    """Resolve one draft preview press or read its current readouts."""
+def preview_draft(draft, page_id, button, *, test_entry=False, item_id=None):
+    """Resolve a draft gesture without accessing Home Assistant state."""
     page = draft_page(draft, page_id)
     control = draft_gesture(page, button, item_id)
     action = control.get("action")
     link = control.get("link")
     destination = draft["pages"].get(str(link)) if link != page_id else None
     on_entry = page.get("on_entry") if test_entry else (destination or {}).get("on_entry")
+
+    def describe(binding):
+        if binding is None:
+            return None
+        return {"label": ACTION_LABELS[binding["kind"]], "target": binding["target"],
+                "status": "preview", "message": "Simulated press."}
+
     return {
         "page": page_id,
         "link": link,
         "navigation": "link" in control,
         "back": control.get("back", False),
-        "action": plan_action(action, get_state(action["target"]), unit) if action else None,
-        "entry_action": plan_action(on_entry, get_state(on_entry["target"]), unit) if on_entry else None,
-        "fields": {slot: field_value(field["kind"], get_state(field["target"]), unit)
-                   for slot, field in page["fields"].items()},
+        "action": describe(action),
+        "entry_action": describe(on_entry),
     }
 
 
