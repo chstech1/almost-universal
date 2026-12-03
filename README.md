@@ -2,14 +2,14 @@
 
 **Making the SwitchBot Universal Remote live up to its name.**
 
-We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth. Home Assistant stores the action bindings and provides a draft editor for future editable handheld screens.
+We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth. Home Assistant stores the action bindings and lets you build and flash a menu from its editor.
 
 ![Component side of the opened SwitchBot Universal Remote, showing the battery and V06 main board](images/component-side.jpg)
 
 ## Firmware and Home Assistant tracks
 
-- **Send-only (0.1.x).** The handset runs fixed menus and sends button presses to Home Assistant. The handset cannot read Home Assistant state. The send-only release pairs the fixed DSP firmware with the matching Home Assistant integration. [Branch and setup guides](https://github.com/chstech1/almost-universal/tree/send-only) · [Latest send-only release](https://github.com/chstech1/almost-universal/releases/latest)
-- **Read/write development (0.2.x).** Version **0.2.17** pairs the development integration with experimental ARM and DSP firmware for device control and live state on the remote. The first hardware milestone is a fresh Climate reading. [Branch and firmware documentation](https://github.com/chstech1/almost-universal/tree/read-write) · [0.2.17 source snapshot](https://github.com/chstech1/almost-universal/tree/v0.2.17)
+- **Send-only 0.1.21 is the more mature release for everyday control.** Its V06 firmware displays local menus and sends button presses to Home Assistant. The integration includes seven device templates, Favorites, and a firmware updater that works over a connectable Bluetooth adapter or ESPHome proxy. [Release downloads](https://github.com/chstech1/almost-universal/releases/tag/v0.1.21) · [First and subsequent firmware flashes](https://github.com/chstech1/almost-universal/blob/v0.1.21/docs/send-only-firmware-builder.md)
+- **Read/write 0.2.x is still in development.** The experimental ARM and DSP firmware pair with the development integration. This is the track for live state on the remote, starting with a Climate reading. [Read/write branch](https://github.com/chstech1/almost-universal/tree/read-write) · [0.2.17 development snapshot](https://github.com/chstech1/almost-universal/tree/v0.2.17)
 
 ## Current hardware milestone
 
@@ -37,9 +37,7 @@ On macOS, run `python worws_ota.py scan --normal` to find a running remote or `p
 
 ## Build menus in Home Assistant
 
-Copy `custom_components/ununiversal_remote` into your Home Assistant config directory under `custom_components` and restart Home Assistant. Add **Almost Universal** under **Settings → Devices & services → Add integration**, then open **Remote Menus** in the sidebar. Use **Fixed bindings** for the stock-ARM bench profiles. **Menu builder** saves, imports, exports, and previews draft layouts in Home Assistant. Pushing those drafts to the stock-ARM handset remains in development.
-
-Home Assistant can use an existing Bluetooth adapter or active proxy. For the stock v4.8 ARM bench setup, identify the spare and select a matching fixed profile. Bluetooth works independently of MQTT. [Stock handheld setup](docs/stock-handheld-ha.md)
+Install **v0.1.21 send-only** through HACS or use the integration ZIP from the release. The firmware workspace uses **Firmware Compiler 0.1.2** on amd64 Home Assistant OS. Open **Remote Menus → Menu builder** to design a layout, then follow the flash guide for your first install and later updates. [Home Assistant setup](https://github.com/chstech1/almost-universal/blob/v0.1.21/docs/send-only-home-assistant.md) · [Firmware flash guide](https://github.com/chstech1/almost-universal/blob/v0.1.21/docs/send-only-firmware-builder.md)
 
 For testing over MQTT, configure Home Assistant’s MQTT integration and install `paho-mqtt` in a local Python environment to run the simulator.
 
