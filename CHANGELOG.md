@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.21 · Send-only
+
+This is the more mature release track for button-driven Home Assistant control. Live state on the remote is part of ongoing 0.2.x read/write development.
+
+- Send-only templates suggest Home Assistant commands for Watch TV, Music, Climate, Fan, Room Lights, Shades & Blinds, and Scenes. Music uses Left, Right and OK for playback, and supported equipment uses the dedicated volume, mute and channel keys.
+- Menu Builder adds a starter menu, editable device suggestions, a command catalog with dry-run checks and entity replacement, and Save & update.
+- The DSP builds scrollable lists, an optional Home Favorites row, and per-button color overrides. It goes directly to the menu on startup. Last-page restoration and a cold-start logo require a verified wake signal.
+- Each configured remote has an independent draft, saved adapter choice, and firmware history. The verified previous image can be restored with its matching signed commands. Bluetooth transfers run one at a time.
+- Firmware Compiler 0.1.2 builds and verifies the saved draft and flashes it over a connectable Bluetooth adapter or ESPHome proxy. [First and subsequent firmware flashes](docs/send-only-firmware-builder.md)
+
 ## 0.1.20
 
 - The send-only Home Assistant preview shows menu navigation and command assignments. It no longer displays live temperatures, playback metadata, power, position, volume, or other entity values.

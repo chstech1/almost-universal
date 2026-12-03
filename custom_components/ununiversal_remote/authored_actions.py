@@ -8,7 +8,7 @@ from time import monotonic
 from homeassistant.core import Context
 
 from .menu import CONTROLS, DOMAIN
-from .menu_draft import ACTION_DOMAINS, _canonical, _page_bindings, compile_summary
+from .menu_draft import ACTION_DOMAINS, _canonical, _page_bindings, compile_summary, expanded_favorites
 from .stock import AUTHORED_BUTTON_KIND, AUTHORED_BUTTONS, AUTHORED_TILE_KIND
 
 AUTHORED_TILE_EVENT = f"{DOMAIN}_authored_tile"
@@ -18,6 +18,7 @@ AUTHORED_ACTIONS_PROFILE = "authored_actions_v1"
 
 def authored_actions(draft, reachable):
     """Project supported reachable gestures onto their wire slots."""
+    draft = expanded_favorites(draft)
     actions = {}
     for page_id in reachable:
         for gesture, control, active in _page_bindings(draft["pages"][str(page_id)]):
@@ -96,6 +97,7 @@ class AuthoredDispatch:
     context: Context
     actions: dict
     activation: object
+    installed: bool = False
     since: float = field(default_factory=monotonic)
     pending: set = field(default_factory=set)
 

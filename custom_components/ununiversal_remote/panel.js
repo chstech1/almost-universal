@@ -71,6 +71,7 @@ class AlmostUniversalPanel extends HTMLElement {
         h1 { font-size: 22px; letter-spacing: -.025em; }
         h2 { font-size: 17px; letter-spacing: -.015em; }
         header .spacer { flex: 1; }
+        #handheld-select { max-width: 40%; }
         main { max-width: 1350px; padding: 24px; margin: auto; }
         .layout { display: grid; grid-template-columns: minmax(172px, .66fr) minmax(290px, 1.45fr) minmax(240px, 1fr); gap: 22px; align-items: start; }
         .surface { padding: 20px; background: var(--paper); border: 1px solid var(--line); border-radius: 14px; min-width: 0; }
@@ -153,6 +154,7 @@ class AlmostUniversalPanel extends HTMLElement {
         <ha-menu-button></ha-menu-button>
         <h1>Remote Menus</h1>
         <div class="spacer"></div>
+        <select id="handheld-select" aria-label="Remote" hidden></select>
         <button id="handheld-draft" hidden>Handheld draft</button>
         <button id="reload" hidden>Reload</button>
         <button id="save" class="save" disabled>Save</button>
@@ -242,8 +244,42 @@ class AlmostUniversalPanel extends HTMLElement {
     this.$("#builder-workspace").firstChild?.portable.disarm();
   }
 
-  call(action, data) {
-    return this.ha.callWS({ type: `${DOMAIN}/${action}`, ...data });
+  call(action, data, entryId = this.entryId) {
+    return this.ha.callWS({ type: `${DOMAIN}/${action}`, ...(entryId && { entry_id: entryId }), ...data });
+  }
+
+  async loadRemotes() {
+    const remotes = await this.ha.callWS({ type: `${DOMAIN}/remotes` });
+    if (!remotes.length) return;
+    const select = this.$("#handheld-select");
+    select.replaceChildren(...remotes.map(remote => new Option(remote.label, remote.id)));
+    this.entryId = select.value;
+    select.hidden = remotes.length < 2;
+    select.onchange = async () => {
+      const next = select.value;
+      const workspace = this.$("#builder-workspace");
+      if (workspace.firstChild?.portable.dirty) {
+        select.value = this.entryId;
+        this.notice("Save the current draft before switching remotes.", true);
+        return;
+      }
+      select.disabled = true;
+      try {
+        const showBuilder = this.wantBuilder;
+        await workspace.firstChild?.portable.disarm();
+        clearTimeout(workspace.firstChild?.portable.firmwarePoll);
+        workspace.replaceChildren();
+        workspace.hidden = true;
+        this.$("#handheld-workspace").replaceChildren();
+        this.$("#handheld-modes").hidden = true;
+        this.$("main").hidden = false;
+        this.entryId = next;
+        await this.load(false);
+        if (showBuilder && !this.$("#handheld-modes").hidden) await this.openBuilder();
+      } finally {
+        select.disabled = false;
+      }
+    };
   }
 
   notice(message = "", error = false) {
@@ -252,12 +288,14 @@ class AlmostUniversalPanel extends HTMLElement {
     notice.classList.toggle("error", error);
   }
 
-  async load() {
+  async load(discover = true) {
     try {
       this.notice("Loading menus…");
+      if (discover) await this.loadRemotes();
       const configuration = await this.call("get");
       this.useConfiguration(configuration);
       if (configuration.ble_mode === "stock_v48_handheld") {
+        this.notice();
         await this.mountHandheldDraft(configuration);
         this.$("main").hidden = this.$("#save").hidden = true;
         this.$("#handheld-workspace").hidden = false;
@@ -265,6 +303,7 @@ class AlmostUniversalPanel extends HTMLElement {
         if (!configuration.ble_address) await this.openBuilder();
         return;
       }
+      this.$("main").hidden = this.$("#save").hidden = false;
       this.selected = this.menu.home;
       this.button = SHORTCUTS[0];
       this.$(".layout").hidden = false;
@@ -314,7 +353,7 @@ class AlmostUniversalPanel extends HTMLElement {
   }
 
   async mountHandheldDraft(configuration) {
-    await import("/ununiversal_remote/handheld-draft.js?v=0.1.20");
+    await import("/ununiversal_remote/handheld-draft.js?v=0.1.21");
     const draft = element("almost-universal-handheld-draft");
     if (configuration) {
       draft.configureMatched(
@@ -357,11 +396,12 @@ class AlmostUniversalPanel extends HTMLElement {
     button.disabled = true;
     status.textContent = "Loading draft…";
     try {
+      const entryId = this.entryId;
       const [{ MenuBuilder }, saved] = await Promise.all([
-        import("/ununiversal_remote/menu-builder.js?v=0.1.20"), this.call("draft_get"),
+        import("/ununiversal_remote/menu-builder.js?v=0.1.21"), this.call("draft_get"),
       ]);
       const element_ = element("almost-universal-handheld-draft");
-      element_.portable = new MenuBuilder(element_, (action, data) => this.call(action, data), () => this.ha.states, saved);
+      element_.portable = new MenuBuilder(element_, (action, data) => this.call(action, data, entryId), () => this.ha.states, saved);
       workspace.replaceChildren(element_);
       status.textContent = "";
       if (this.wantBuilder) this.showBuilder(true);

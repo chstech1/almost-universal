@@ -1,4 +1,6 @@
-# Almost Universal 0.1.20 send-only firmware
+# Almost Universal 0.1.20 fixed-profile firmware
+
+For 0.1.21 send-only, use the Home Assistant compiler and updater for the first and subsequent flashes. The sections below document the older 0.1.20 fixed image. [0.1.21 flash guide](send-only-firmware-builder.md)
 
 **W4600000 REV V06 with stock v4.8 ARM.** Use the fixed-profile DSP and select **Almost Universal · Stock ARM v4.8** (`stock_v48_handheld`) in Home Assistant. The DSP handles navigation locally and sends button events to Home Assistant, where bindings run actions. The integration subscribes to stock Bluetooth notifications and uses the stock firmware-version query. The handset has fixed captions and a Climate placeholder. Home Assistant sends no live values, images, settings or menus to the handset in this profile.
 

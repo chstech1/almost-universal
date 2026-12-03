@@ -1,0 +1,472 @@
+--- a/firmware/dsp-v48-native-menu/build.py
++++ b/firmware/dsp-v48-native-menu/build.py
+@@ -47,6 +47,7 @@
+ R5_ZIP_SHA = "dc2a1d81812bc2f37a51c0cbdacc0db9bd246adb1cb6393021ec0de73190be4f"
+ R10_PACKAGE_SHA = "36469c94c7fc8e0ea85fa8719861e05379e0905cee9a9ecca4ae9bc3602b3194"
+ R10_FENCE = "9dea2f14225f"
++R11_PIN_SHA = "37133ab7f8a862f0344dc11ad38c0592979686c17a471c38f818d9be330d1a7d"
+ STOCK_RES_SHA = "36fd425591f59833f2dd252b43f6dc1d71629c6bb34614733ed5ae8b827b6852"
+ 
+ SLOTS = {
+@@ -266,7 +267,7 @@
+     return candidate, symbols
+ 
+ 
+-def smoke(prefix, work, candidate, symbols):
++def smoke(prefix, work, candidate, symbols, *, all_actions=False):
+     def rebase(data):
+         return b"".join(pack("<I", address - BASE + SIM) for (address,) in
+                         ((unpack_from("<I", data, j)[0],) for j in range(0, len(data), 4)))
+@@ -340,7 +341,8 @@
+     frames = []
+     for offset in range(0, len(records), 19):
+         payload = records[offset:offset+19]
+-        require(payload[:7] == bytes.fromhex("11 00 7e 55 52 01 11"), "Unexpected Office tag-19 prefix")
++        require(payload[:6] == bytes.fromhex("11 00 7e 55 52 01") and
++                payload[6] in ((0x11, 0x12) if all_actions else (0x11,)), "Unexpected authored tag-19 prefix")
+         # Stock normal plaintext forwarding prepends three zero metadata bytes after the opcode.
+         frames.append({"ipc_prefix": payload.hex(), "wire": (payload[2:3] + bytes(3) + payload[3:]).hex()})
+     return frames
+@@ -356,12 +358,12 @@
+     return dsp
+ 
+ 
+-def office_contract(raw, fence, work):
++def office_contract(raw, fence, work, *, all_actions=False):
+     if fence is None:
+-        (work / "office_actions.inc").write_text("#define OFFICE_ACTIONS 0\n")
++        (work / "office_actions.inc").write_text("#define OFFICE_ACTIONS 0\n#define ALL_ACTIONS 0\n")
+         return None
+     require(re.fullmatch(r"[0-9a-f]{12}", fence) and fence != "000000000000",
+-            "Expected a nonzero six-byte lowercase Office fencing tag")
++            "Expected a nonzero six-byte lowercase deployment tag")
+     package = json.loads(raw)
+     pages = package["pages"]
+     page_id, entry = 7, package["entry"]
+@@ -376,7 +378,8 @@
+             "Office Lights needs exactly the three saved action item IDs")
+     require(sum(tile.get("link") == page_id for tile in pages[str(entry)].get("items", [])) == 1,
+             "Expected one Office Lights route from Home")
+-    content = f"#define OFFICE_ACTIONS 1\n#define OFFICE_PAGE {page_id}\n#define OFFICE_VIEW {ordered.index(page_id)}\n"
++    content = (f"#define OFFICE_ACTIONS 1\n#define ALL_ACTIONS {int(all_actions)}\n"
++               f"#define OFFICE_PAGE {page_id}\n#define OFFICE_VIEW {ordered.index(page_id)}\n")
+     content += "#define OFFICE_ITEMS " + ", ".join(map(str, ids)) + "\n"
+     content += "#define OFFICE_FENCE " + ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(fence)) + "\n"
+     (work / "office_actions.inc").write_text(content)
+@@ -399,14 +402,32 @@
+     parser.add_argument("--deployed-r4", type=Path, required=True)
+     parser.add_argument("--deployed-visual", type=Path, required=True)
+     parser.add_argument("--deployed-r5", type=Path, required=True)
+-    parser.add_argument("--office-fence")
++    fences = parser.add_mutually_exclusive_group()
++    fences.add_argument("--office-fence", help="deployment tag for the existing Office-only build")
++    fences.add_argument("--action-fence", help="all-actions tag for a development build without an output ZIP")
++    fences.add_argument("--action-pin", type=Path, help="reviewed target-free revision 11 all-actions pin")
+     parser.add_argument("--event-fixture", type=Path)
+     parser.add_argument("--icon-catalog", type=Path, required=True)
+     parser.add_argument("--render-dir", type=Path)
+     args = parser.parse_args()
++    action_pin = None
++    all_actions = args.action_pin is not None or args.action_fence is not None
++    fence = args.action_fence if all_actions else args.office_fence
++    if args.action_pin is not None:
++        pinned_bytes = args.action_pin.read_bytes()
++        require(sha256(pinned_bytes).hexdigest() == R11_PIN_SHA, "Expected the reviewed saved revision 11 action pin")
++        action_pin = json.loads(pinned_bytes)
++        require(action_pin["revision"] == 11 and args.package_sha256 == action_pin["layout_sha256"],
++                "The all-actions pin and device package digest must describe the same saved layout")
++        fence = action_pin["deployment_tag"]
++    if all_actions:
++        require(fence != R10_FENCE, "The deployed Office-only tag cannot enable the all-actions build")
+     if args.output:
+-        require((args.package_sha256, args.office_fence) == (R10_PACKAGE_SHA, R10_FENCE),
+-                "The exact saved revision 10 layout and Office Lights tag are required for an output ZIP")
++        if all_actions:
++            require(action_pin is not None, "All-actions ZIP output requires the fresh reviewed deployment pin")
++        else:
++            require((args.package_sha256, args.office_fence) == (R10_PACKAGE_SHA, R10_FENCE),
++                    "The exact saved revision 10 layout and Office Lights tag are required for an output ZIP")
+         require(args.output.name.endswith(".OFFLINE.zip"), "Use a new .OFFLINE.zip output path")
+     prefix = str(Path(args.tool_prefix).expanduser().resolve()) if "/" in args.tool_prefix else args.tool_prefix
+     stock = load(args.stock_v48, STOCK_ARCHIVE_SHA, STOCK_DSP_SHA)
+@@ -424,20 +445,41 @@
+     with TemporaryDirectory(prefix="authored-menu-proof-") as directory:
+         work = Path(directory)
+         require(sha256(raw).hexdigest() == args.package_sha256, "The device package does not match its pinned digest")
+-        office_page = office_contract(raw, args.office_fence, work)
+-        coverage = compile_package(raw, args.package_sha256, stock, work, office_page)
+-        if office_page is not None:
++        office_page = office_contract(raw, fence, work, all_actions=all_actions)
++        coverage = compile_package(raw, args.package_sha256, stock, work, office_page, all_actions=all_actions)
++        if all_actions:
++            coverage["action_fence"] = fence
++            expected_slots = {(action["kind"], action["page"], action["slot"])
++                              for action in coverage["enabled_actions"]}
++            if action_pin is not None:
++                pinned_slots = {(slot["report_kind"], slot["page_id"], slot["slot_id"])
++                                for slot in action_pin["slots"]}
++                require(len(raw) == action_pin["layout_bytes"] and coverage["version"] == action_pin["layout_version"] and
++                        len(pinned_slots) == action_pin["action_count"] == 23 and pinned_slots == expected_slots,
++                        "The compiled slots must match the complete reviewed revision 11 pin")
++                coverage["saved_revision"] = action_pin["revision"]
++        elif office_page is not None:
+             coverage["disabled_actions"] = [i for i in coverage["disabled_actions"] if not i.startswith("page 7 tile ")]
+             coverage["office_actions"] = {"page": office_page, "items": [1, 2, 3], "fence": args.office_fence}
+-        render = make_layout(raw, args.icon_catalog.read_bytes(), stock, resources, work, office_page)
++        render = make_layout(raw, args.icon_catalog.read_bytes(), stock, resources, work, office_page,
++                             all_actions=all_actions)
+         coverage["visuals"] = render[-1]
+         coverage["visuals"]["physical_only_icons"] = coverage.pop("icons")["physical_only"]
+-        prepare(args.approved_png, work)
++        prepare(args.approved_png, work, all_actions=all_actions)
+         candidate, symbols = build(prefix, work, stock, reference, working, office, header, authored, visual, r5)
+         run([f"{prefix}-size", "-A", "handheld.o"], cwd=work, check=True)
+         print((work / "handheld.su").read_text(), flush=True)
+-        frames = smoke(prefix, work, candidate, symbols)
+-        require(len(frames) == (4 if office_page is not None else 0), "Unexpected Office fixture event count")
++        frames = smoke(prefix, work, candidate, symbols, all_actions=all_actions)
++        if all_actions:
++            observed_slots = set()
++            for frame in frames:
++                payload = bytes.fromhex(frame["ipc_prefix"])
++                require(payload[-6:] == bytes.fromhex(fence), "Wrong tag in all-actions fixture")
++                observed_slots.add(tuple(payload[6:9]))
++            require(observed_slots == expected_slots and len(frames) == len(expected_slots) + 1,
++                    "All-actions fixture did not exercise the exact saved slots")
++        else:
++            require(len(frames) == (4 if office_page is not None else 0), "Unexpected Office fixture event count")
+     if args.event_fixture:
+         with args.event_fixture.open("x") as fixture:
+             json.dump(frames, fixture, indent=2)
+--- a/firmware/dsp-v48-native-menu/handheld.c
++++ b/firmware/dsp-v48-native-menu/handheld.c
+@@ -10,6 +10,9 @@
+     const char *title;
+     uint8_t destinations[4], soft[4];
+     uint8_t hard_back, count, cursor, parent, parent_focus;
++#if ALL_ACTIONS
++    uint8_t placement, tile_actions, key_profile;
++#endif
+ };
+ 
+ #include "authored_menu.inc"
+@@ -532,11 +535,19 @@
+ #if OFFICE_ACTIONS
+ extern void stock_ipc_send(unsigned tag, const uint8_t *payload, unsigned length);
+ 
++#if ALL_ACTIONS
++static __attribute__((noinline)) void send_authored_action(unsigned page, unsigned kind, unsigned id,
++                                                          const uint8_t *stamp)
++#else
+ static __attribute__((noinline)) void send_office_item(unsigned id, const uint8_t *stamp)
+-{
++#endif
++{
++#if !ALL_ACTIONS
++    enum { page = OFFICE_PAGE, kind = 0x11 };
++#endif
+     /* The ARM copies the entire stock envelope, then forwards the first 17 body bytes. */
+     uint8_t payload[0x302] __attribute__((aligned(4))) = {
+-        17, 0, 0x7e, 'U', 'R', 1, 0x11, OFFICE_PAGE, id,
++        17, 0, 0x7e, 'U', 'R', 1, kind, page, id,
+         stamp[0], stamp[1], stamp[2], stamp[3], OFFICE_FENCE
+     };
+     stock_ipc_send(19, payload, sizeof payload);
+@@ -595,7 +606,11 @@
+     if (!key || key == handheld_state.transition_key)
+         return;
+ #if OFFICE_ACTIONS
++#if ALL_ACTIONS
++    if (report->buttons & ACTION_INPUT_MASK) {
++#else
+     if (key == OK) {
++#endif
+         /* ponytail: The existing RAM word holds a 16-bit folded timestamp.
+            A fold collision drops a fresh OK; the wire retains all four bytes. */
+         const uint8_t *time = report->timestamp;
+@@ -614,6 +629,33 @@
+     unsigned view = handheld_state.view;
+     const struct screen *screen = &screens[view];
+     handheld_state.transition_key = 0;
++#if ALL_ACTIONS
++    unsigned kind, slot;
++    if (action_button_masks[screen->key_profile] & report->buttons) {
++        kind = 0x12;
++        slot = key;
++    } else if (key <= D) {
++        open_view(label, screen, screen->soft[key - 1], key);
++        return;
++    } else if (key == BACK) {
++        open_view(label, screen, screen->hard_back, key);
++        return;
++    } else if (screen->cursor && key == OK) {
++        unsigned focus = handheld_state.focus;
++        slot = screen->destinations[focus];
++        if (!(screen->tile_actions & (1u << focus))) {
++            open_view(label, screen, slot, 0);
++            return;
++        }
++        kind = 0x11;
++    } else {
++        if (screen->cursor)
++            move_focus(label, key, screen->count);
++        return;
++    }
++    if (stock_get_child(stock_nodev.container, MENU_END - 1))
++        send_authored_action(screen->placement, kind, slot, report->timestamp);
++#else
+     if (key <= D) {
+         open_view(label, screen, screen->soft[key - 1], key);
+     } else if (key == BACK) {
+@@ -631,4 +673,5 @@
+     } else if (screen->cursor) {
+         move_focus(label, key, screen->count);
+     }
+-}
++#endif
++}
+--- a/firmware/dsp-v48-native-menu/authored.py
++++ b/firmware/dsp-v48-native-menu/authored.py
+@@ -15,6 +15,13 @@
+              "channel_down", "mute", "volume_down", "volume_up"}
+ SOFT_KEYS = ("soft_1", "soft_2", "soft_3", "soft_4")
+ NONE, BACK = 0, 255
++# Raw stock companion mask and canonical stock control ID.
++ACTION_BUTTONS = {
++    "soft_1": (0x1, 0x01), "soft_2": (0x2, 0x02), "soft_3": (0x4, 0x03),
++    "ok": (0x200, 0x0b), "mute": (0x20000, 0x0f),
++    "volume_up": (0x1000, 0x10), "volume_down": (0x10000, 0x11),
++}
++OK_MASK = ACTION_BUTTONS["ok"][0]
+ 
+ 
+ def check(condition, context):
+@@ -51,7 +58,7 @@
+             for char, index in indices.items()}
+ 
+ 
+-def compile_package(raw, digest, stock, work, office_page=None):
++def compile_package(raw, digest, stock, work, office_page=None, *, all_actions=False):
+     check(sha256(raw).hexdigest() == digest, "input does not match the supplied SHA-256")
+     check(0 < len(raw) <= 8192, "device package length")
+     try:
+@@ -226,21 +233,54 @@
+             pending.append(target)
+     check(len(parents) == len(ids), "projection contains unreachable pages")
+ 
+-    emitted = []
++    emitted, mask_bank, active = [], [0], {}
++    if all_actions:
++        report["enabled_actions"] = []
+     for page in ids:
+         title, tiles, captions, lines, dpad, links, soft, hard_back, actions = parsed[page]
+         parent, focus = parents[page]
++        placement_data = ()
++        if all_actions:
++            controls, tile_slots = {}, {}
++            for key, control in pages[page]["controls"].items():
++                if control.get("action"):
++                    check(key in ACTION_BUTTONS and not (key == "ok" and dpad == "cursor"),
++                          f"page {page} has a reserved or unsupported action button: {key}")
++                    mask, slot = ACTION_BUTTONS[key]
++                    controls[mask] = slot
++                    report["enabled_actions"].append({"page": page, "kind": 0x12, "slot": slot, "button": key})
++            for index, tile in enumerate(pages[page].get("items", [])):
++                if tile.get("action"):
++                    tile_slots[index] = tile["id"]
++                    report["enabled_actions"].append({"page": page, "kind": 0x11, "slot": tile["id"]})
++            active[page] = (controls, tile_slots)
++            action_mask = sum(controls)
++            if action_mask not in mask_bank:
++                mask_bank.append(action_mask)
++            links = [tile_slots.get(index, target) for index, target in enumerate(links)]
++            tile_mask = sum(1 << index for index in tile_slots)
++            placement_data = tuple(map(str, (page, tile_mask, mask_bank.index(action_mask))))
+         emitted.append("    {" + ", ".join((c_string(title),
+                         "{" + ", ".join(map(str, links or [0])) + "}",
+                         "{" + ", ".join(map(str, soft)) + "}",
+-                        str(hard_back), str(len(tiles)), str(int(dpad == "cursor")), str(parent), str(focus))) + "},")
+-    (work / "authored_menu.inc").write_text("static const struct screen screens[] = {\n" +
++                        str(hard_back), str(len(tiles)), str(int(dpad == "cursor")), str(parent), str(focus),
++                        *placement_data)) + "},")
++    prefix = ""
++    if all_actions:
++        input_mask = OK_MASK
++        for mask in mask_bank:
++            input_mask |= mask
++        prefix = ('static const uint32_t action_button_masks[] __attribute__((section(".retired_audio.art"), used))'
++                  ' = {' + ", ".join(map(hex, mask_bank)) + '};\n' +
++                  f'#define ACTION_INPUT_MASK {input_mask:#x}u\n')
++        report["disabled_actions"].clear()
++    (work / "authored_menu.inc").write_text(prefix + "static const struct screen screens[] = {\n" +
+                                              "\n".join(emitted) + "\n};\n")
+-    write_fixture(work, ids, parsed, routes, office_page)
++    write_fixture(work, ids, parsed, routes, office_page, active)
+     return report
+ 
+ 
+-def write_fixture(work, ids, parsed, routes, office_page):
++def write_fixture(work, ids, parsed, routes, office_page, active):
+     """Exercise every rendered page and local route using stock companion reports."""
+     indexes = {page: index for index, page in enumerate(ids)}
+     masks = {"soft_1": 1, "soft_2": 2, "soft_3": 4, "soft_4": 8, "back": 1 << 10}
+@@ -250,11 +290,25 @@
+     def expect(page, focus):
+         tests.append(f"    CHECK(check_frame({indexes[page]}, {focus}) == 0 && sent == expected_sends);")
+ 
+-    def press(mask, page, focus):
++    def press(mask, page, focus, action=None):
+         stamp = len(tests) + 1
+         tests.append(f"    press({mask:#x}, {stamp});")
++        if action is not None:
++            kind, slot = action
++            tests.append(f"    CHECK(sent == ++expected_sends && check_authored_packet({kind}, {page}, {slot}, {stamp}));")
++            tests.append(f"    press({mask:#x}, {stamp});")
++            for phase in (0, 2, 3, 4, 5):
++                tests.append(f"    raw_report(10, {mask:#x}, {phase}, 0, {stamp + phase});")
++            tests.append(f"    raw_report(10, {mask:#x}, 1, 1, {stamp + 6});")
++            tests.append(f"    raw_report(9, {mask:#x}, 1, 0, {stamp + 7});")
++            tests.append(f"    raw_report(10, {(mask | right):#x}, 1, 0, {stamp + 8});")
+         expect(page, focus)
+         return stamp
++
++    def press_control(mask, page, focus):
++        control_slots, _ = active.get(page, ({}, {}))
++        slot = control_slots.get(mask)
++        return press(mask, page, focus, (0x12, slot) if slot is not None else None)
+ 
+     def move(page, start, end):
+         if start & 1 and not end & 1:
+@@ -272,13 +326,13 @@
+         focus = 0
+         expect(page, focus)
+         for mask in (1 << 11, 1 << 17, 1 << 12, 1 << 16, 1 << 15, 1 << 18):
+-            press(mask, page, focus)
++            press_control(mask, page, focus)
+         for index, destination in enumerate(soft):
+             if destination == NONE:
+-                press(1 << index, page, focus)
++                press_control(1 << index, page, focus)
+         if dpad != "cursor":
+             for mask in (left, right, up, down, ok):
+-                press(mask, page, 0)
++                press_control(mask, page, 0)
+         for target, tile, context in routes[page]:
+             if tile is not None:
+                 focus = move(page, focus, tile)
+@@ -305,7 +359,9 @@
+             for tile in range(len(tiles)):
+                 focus = move(page, focus, tile)
+                 if links[tile] == NONE and page != office_page:
+-                    press(ok, page, focus)
++                    _, tile_slots = active.get(page, ({}, {}))
++                    slot = tile_slots.get(tile)
++                    press(ok, page, focus, (0x11, slot) if slot is not None else None)
+ 
+     visit(ids[0])
+     (work / "authored_tests.inc").write_text("\n".join(tests) + "\n")
+--- a/firmware/dsp-v48-native-menu/smoke.c
++++ b/firmware/dsp-v48-native-menu/smoke.c
+@@ -803,6 +803,9 @@
+     const char *title;
+     uint8_t destinations[4], soft[4];
+     uint8_t hard_back, count, cursor, parent, parent_focus;
++#if ALL_ACTIONS
++    uint8_t placement, tile_actions, key_profile;
++#endif
+ };
+ #include "authored_menu.inc"
+ 
+@@ -931,6 +934,15 @@
+ }
+ #endif
+ 
++#if ALL_ACTIONS
++static bool check_authored_packet(unsigned kind, unsigned page, unsigned slot, uint32_t timestamp)
++{
++    return last_frame[6] == kind && last_frame[7] == page && last_frame[8] == slot &&
++           last_frame[9] == (uint8_t)timestamp && last_frame[10] == (uint8_t)(timestamp >> 8) &&
++           last_frame[11] == (uint8_t)(timestamp >> 16) && last_frame[12] == (uint8_t)(timestamp >> 24);
++}
++#endif
++
+ static int check_authored_navigation(void)
+ {
+ #include "authored_tests.inc"
+--- a/firmware/dsp-v48-native-menu/visual.py
++++ b/firmware/dsp-v48-native-menu/visual.py
+@@ -160,7 +160,7 @@
+     return fit(0)[1]
+ 
+ 
+-def make_layout(raw, catalog, stock, resources, work, office_page=None):
++def make_layout(raw, catalog, stock, resources, work, office_page=None, *, all_actions=False):
+     expect = stock[0x4AA38:0x4AA50]
+     check(expect == bytes.fromhex("00ff00000055aaff00112233445566778899aabbccddeeff") and
+           unpack_from("<4I", stock, 0x66554) == (0x2004AA50, 0x2004AA40, 0x2004AA38, 0x2004AA3C),
+@@ -265,13 +265,13 @@
+                                                        (True, "minus", "Lower cool"), (True, "plus", "Raise cool")],
+                   "Climate pairing outside the verified saved shape")
+             add("Unavailable", 14, 92, 212, 42, VALUE_RULE)
+-            # The exact export pins these four inert authored items. Their targets stay in HA.
++            # Climate uses the same stepper geometry in both release modes.
+             for i, role in enumerate(("heat_target", "cool_target")):
+                 y = 142 if i == 0 else 196
+                 add(reading(fields[role], 12) + "\nUnavailable", 14, y + 5, 100, 36, MUTED)
+                 for j in range(2):
+                     tile = page["items"][2 * i + j]
+-                    add(mark(tile["icon"], 16), 114 if j == 0 else 172, y, 54, 44, STEP, 2 * i + j)
++                    add(mark(tile["icon"], 16), 114 if j == 0 else 172, y, 54, 44, TILE if all_actions else STEP, 2 * i + j)
+         elif presentation == "tv":
+             add(reading(fields["tv_input"]), 14, 78, 212, 16, MUTED)
+             add(mark(page.get("icon", "tv"), 24), 106, 94, 28, 30, SPOTLIGHT)
+@@ -290,7 +290,7 @@
+                     reading(fields["playback_state"]) + " --\n" +
+                     reading(fields["tv_volume"]) + " / " + reading(fields["tv_mute"]) + " --",
+                     14, 74, 212, 64, MUTED)
+-            elif any(item.get("action") for item in items) and key != office_page:
++            elif any(item.get("action") for item in items) and key != office_page and not all_actions:
+                 add(" Actions unavailable", 11, 50, 177, 16, MUTED)
+             for i, item in enumerate(items):
+                 if item.get("icon"):
+@@ -299,7 +299,7 @@
+                 else:
+                     text = wrap(reading(item), 97)
+                     height = 49
+-                active = key == office_page
++                active = all_actions or key == office_page
+                 y = (207 if i & 2 else 145) if music else (145 if i & 2 else 78)
+                 add(text, 123 if i & 1 else 14, y, 103, height,
+                     PASSIVE if item.get("action") and not active else TILE, i)
+@@ -311,7 +311,7 @@
+             control = page["controls"].get(f"soft_{i+1}")
+             if control:
+                 caption = chr(65 + i) + " " + mark(control.get("icon")) + "\n" + control["label"]
+-                add(caption, 60*i+1, 274, 58, 46, DISABLED if control.get("action") else CAPTION)
++                add(caption, 60*i+1, 274, 58, 46, DISABLED if control.get("action") and not all_actions else CAPTION)
+         layouts[key] = widgets
+     stock_icons = raster_icons(catalog, used)
+     icon_rows = [(used[name, size, advance], mask, advance, 26 if size == 24 else 13,
+--- a/firmware/dsp-v48-native-menu/encode_full_splash.py
++++ b/firmware/dsp-v48-native-menu/encode_full_splash.py
+@@ -78,7 +78,7 @@
+     return "\n".join([*lines, "};"])
+ 
+ 
+-def prepare(approved, work):
++def prepare(approved, work, *, all_actions=False):
+     if sha256(approved.read_bytes()).hexdigest() != ART_SHA:
+         raise SystemExit("Expected the exact approved four-color splash PNG")
+     with Image.open(approved) as image:
+@@ -89,7 +89,10 @@
+     original = bytes(lookup[color] for color in rgb.get_flattened_data())
+     canvas = bytearray(240 * 320)
+     palette = b"".join(color[::-1] + b"\xff" for color in COLORS)
+-    header = [c_array("splash_palette", palette)]
++    splash_palette = c_array("splash_palette", palette)
++    if all_actions:
++        splash_palette = splash_palette.replace("[] =", '[] __attribute__((section(".retired_dump.art"))) =', 1)
++    header = [splash_palette]
+     sizes = []
+     for index, (x, y, width, height) in enumerate(CROPS):
+         indices = bytes(lookup[color] for color in rgb.crop((x, y, x + width, y + height)).get_flattened_data())

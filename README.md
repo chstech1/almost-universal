@@ -4,15 +4,13 @@
 
 We're turning a SwitchBot Universal Remote (W4600000) into a Home Assistant activity remote. The handset runs its own menus and sends button presses to Home Assistant over Bluetooth.
 
-## Send-only 0.1.20
+## Send-only 0.1.21
 
-The 0.1.20 firmware and Home Assistant integration target the **W4600000 REV V06** with stock **v4.8 ARM and resources** and the matching command-only display firmware. The handset sends button events over Bluetooth and Home Assistant runs the assigned actions. The ARM retains stock KATA recovery and the stock updater.
+**The more mature track for everyday remote control.** The firmware targets the **W4600000 REV V06** with stock **v4.8 ARM and resources**. The remote renders its own menu and sends button presses over Bluetooth. Home Assistant runs the assigned actions. Design a menu with seven device templates, Favorites, and button colors, then build and flash it in Home Assistant over a Bluetooth adapter or ESPHome proxy. [Download 0.1.21](https://github.com/chstech1/almost-universal/releases/tag/v0.1.21) · [Home Assistant setup](docs/send-only-home-assistant.md) · [First and subsequent firmware flashes](docs/send-only-firmware-builder.md)
 
-Home Assistant can edit and preview draft menus and run explicitly enabled test actions. Draft exports are files. Live device status, artwork and menu delivery to the handset are part of separate read/write development.
+## Read/write development
 
-Start with the [matching firmware and compatibility guide](docs/send-only-firmware.md) and the [Home Assistant setup guide](docs/send-only-home-assistant.md). Pairing a stock handset alone does not install the command-only display firmware. [Version history](CHANGELOG.md)
-
-The **0.2.x** track develops firmware and a Home Assistant integration for two-way data. Its first physical milestone is a live Climate reading. [Read/write development](https://github.com/chstech1/almost-universal/tree/read-write)
+The separate **0.2.x** track is still in development. It is where we are working on sending live Home Assistant state back to the remote, starting with a Climate reading. [Read/write branch](https://github.com/chstech1/almost-universal/tree/read-write) · [0.2.17 development snapshot](https://github.com/chstech1/almost-universal/tree/v0.2.17)
 
 ![Component side of the opened SwitchBot Universal Remote, showing the battery and V06 main board](images/component-side.jpg)
 
@@ -42,11 +40,7 @@ On macOS, run `python worws_ota.py scan --normal` to find a running remote or `p
 
 ## Build menus in Home Assistant
 
-Copy `custom_components/ununiversal_remote` into your Home Assistant config directory under `custom_components` and restart Home Assistant. Add **Almost Universal** under **Settings → Devices & services → Add integration**, then open **Remote Menus** in the sidebar. Use **Fixed bindings** for the matching fixed firmware profile. **Menu builder** saves, imports, exports, and previews draft layouts in Home Assistant.
-
-Home Assistant can use an existing Bluetooth adapter or active proxy. Select the profile that matches the installed DSP. This release uses direct Bluetooth with MQTT off. [Stock handheld setup](docs/stock-handheld-ha.md)
-
-Choose **v0.1.20** when installing this integration through HACS. The installation guide also covers a manual setup. [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
+Install **v0.1.21** through HACS or use the integration ZIP from the release. Install **Firmware Compiler 0.1.2** on amd64 Home Assistant OS to build and flash a menu. Add **Almost Universal** under **Settings → Devices & services → Add integration**, then open **Remote Menus** in the sidebar. [Integration setup](docs/send-only-home-assistant.md) · [Compiler setup](docs/send-only-firmware-builder.md#install-or-upgrade-the-compiler-app)
 
 ## Explore the project
 

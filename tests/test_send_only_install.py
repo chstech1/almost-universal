@@ -13,8 +13,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant import loader
 
+import custom_components.ununiversal_remote as integration
 from custom_components.ununiversal_remote.config_flow import RemoteConfigFlow, RemoteOptions
 from custom_components.ununiversal_remote.menu import DOMAIN
+from custom_components.ununiversal_remote.menu_draft import DEFAULT_DRAFT
 from custom_components.ununiversal_remote.remote import Remote
 from custom_components.ununiversal_remote.stock import STOCK_HANDHELD_MODE, STOCK_V1_MODE
 
@@ -35,8 +37,8 @@ class TestSendOnlyInstall(unittest.IsolatedAsyncioTestCase):
                         ignore=shutil.ignore_patterns("__pycache__"))
         found = await loader.async_get_integration(self.hass, DOMAIN)
         version = found.version
-        self.assertEqual(str(version), "0.1.20")
-        self.assertGreater(version, AwesomeVersion("0.1.19"))
+        self.assertEqual(str(version), "0.1.21")
+        self.assertGreater(version, AwesomeVersion("0.1.20"))
         component = await found.async_get_component()
         self.assertTrue(callable(component.async_setup_entry))
 
@@ -46,6 +48,29 @@ class TestSendOnlyInstall(unittest.IsolatedAsyncioTestCase):
         result = await flow.async_step_user({"remote_id": "fixture"})
         self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
         self.assertEqual(result["data"]["ble_mode"], STOCK_HANDHELD_MODE)
+
+    async def test_two_remotes_keep_independent_drafts_and_share_the_sidebar(self):
+        entries = [
+            SimpleNamespace(entry_id=name, data={"remote_id": name}, options={"ble_mode": STOCK_HANDHELD_MODE},
+                            async_create_background_task=lambda hass, coro, task_name:
+                            hass.async_create_background_task(coro, task_name))
+            for name in ("living_room", "bedroom")
+        ]
+        with (patch.object(integration.panel_custom, "async_register_panel", AsyncMock()) as register,
+              patch.object(integration.frontend, "async_remove_panel") as remove):
+            for entry in entries:
+                self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+            register.assert_awaited_once()
+            first, second = entries
+            await first.runtime_data.drafts.save(DEFAULT_DRAFT, 0)
+            self.assertEqual((await second.runtime_data.drafts.load())["revision"], 0)
+            self.assertIsNone(integration._find_remote(self.hass, None))
+            self.assertIs(integration._find_remote(self.hass, "bedroom"), second.runtime_data)
+            self.assertTrue(await integration.async_unload_entry(self.hass, first))
+            remove.assert_not_called()
+            self.assertIs(integration._find_remote(self.hass, None), second.runtime_data)
+            self.assertTrue(await integration.async_unload_entry(self.hass, second))
+            remove.assert_called_once()
 
     async def test_configure_stock_identity_and_restore_legacy_options(self):
         flow = RemoteOptions()

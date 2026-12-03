@@ -138,6 +138,12 @@
           .builder-nav { grid-column: 1 / -1; padding-bottom: 10px; border-bottom: 1px solid var(--divider-color, #c8d0c9); }
           .builder-nav button[aria-pressed="true"] { border-color: var(--primary-color, #526e35); font-weight: 700; }
           .builder-flow { grid-template-columns: minmax(0, 1fr); }
+          .firmware-fields { max-width: 640px; }
+          .firmware-fields fieldset { padding: 12px; }
+          .firmware-fields input[type="text"] { max-width: 250px; }
+          .firmware-confirm { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+          .firmware-confirm input { width: 18px; min-height: 18px; accent-color: var(--primary-color, #526e35); }
+          .firmware-fields output { overflow-wrap: anywhere; white-space: pre-wrap; }
           .builder-designer .preview { position: sticky; top: 12px; }
           .builder-designer #editor { margin-bottom: 0; }
           .builder-editor-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
@@ -263,6 +269,7 @@
           .template-lcd .caption-slot { gap: 2px; font-size: 11px; }
           .template-lcd .caption-letter { display: flex; align-items: center; justify-content: center; gap: 3px;
             color: var(--lcd-muted, #acb5ad); }
+          .captions .caption-slot[data-color-override] :is(.caption-letter, .menu-icon) { color: inherit; }
           .template-lcd .caption-disabled, .template-lcd .caption-disabled .menu-icon { color: var(--lcd-muted, #849087); }
           .builder-template-display { padding-top: 14px; padding-bottom: 0 !important; display: flex;
             flex-direction: column; gap: 4px; }
@@ -310,6 +317,8 @@
             <button type="button" data-workspace="page">Page Designer</button>
             <button type="button" data-workspace="flow">Flow Design</button>
             <button type="button" data-workspace="preview">Preview &amp; Test</button>
+            <button type="button" data-workspace="commands">Commands</button>
+            <button type="button" data-workspace="firmware">Firmware</button>
           </nav>
           <section aria-labelledby="editor"><div class="builder-editor-heading"><h2 id="editor">Screen editor</h2>
               <button id="jump-to-preview" type="button" hidden>Go to page preview</button></div><div class="fields" id="fields"></div>

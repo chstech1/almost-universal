@@ -164,7 +164,7 @@ async def main():
                 hass.services.async_register(domain, name, service)
         handlers = {name: getattr(integration, name) for name in
                     ("draft_get", "draft_save", "draft_validate", "draft_preview", "draft_compile",
-                     "draft_template", "draft_test_mode", "draft_test_press")}
+                     "remotes", "draft_template", "draft_bindings", "draft_test_mode", "draft_test_press", "firmware")}
         handlers["get"] = integration.get_menu
         handlers["save"] = integration.save_menu
         handlers["preview"] = integration.preview

@@ -1,0 +1,890 @@
+--- a/firmware/dsp-v48-native-menu/build.py
++++ b/firmware/dsp-v48-native-menu/build.py
+@@ -1,4 +1,4 @@
+-"""Build an offline authored menu against the exact compact Activities header."""
++"""Build the revision 4 visual bench DSP against the deployed authored image."""
+ 
+ import argparse
+ import json
+@@ -13,6 +13,7 @@
+ 
+ from authored import compile_package
+ from encode_full_splash import prepare
++from visual import linked_renders, make_layout
+ 
+ 
+ HERE = Path(__file__).resolve().parent
+@@ -38,6 +39,9 @@
+ 
+ HEADER_ZIP_SHA = "0ab181911b1982c0b8791ef1518977f652a67fade37f2f41bbd2923d38a4fbe2"
+ HEADER_DSP_SHA = "8844d43533a77ed06f219ce1c927d9492fda9b3181917300197e248e6e99fcd6"
++AUTHORED_ZIP_SHA = "7d8b7f88814316b3019f03eedcaa04c01f463fc244552c285ac49f037c31ca4d"
++AUTHORED_DSP_SHA = "5d87a76d2489c295231cf1c2a34b294774a6ece8b7b51942dfe3bb287053141f"
++STOCK_RES_SHA = "36fd425591f59833f2dd252b43f6dc1d71629c6bb34614733ed5ae8b827b6852"
+ 
+ SLOTS = {
+     "retired_audio": (0x271A4, 0x27405),
+@@ -68,6 +72,8 @@
+     "stock_set_size": 0x11070,
+     "stock_bg_color": 0x3A1B4,
+     "stock_bg_opacity": 0x3A1DC,
++    "stock_border_color": 0x3A1F4,
++    "stock_border_width": 0x3A220,
+     "stock_text_color": 0x3A23C,
+     "stock_text_font": 0x3A280,
+     "stock_text_align": 0x3A2C0,
+@@ -85,6 +91,8 @@
+     "stock_close_page": 0x30148,
+     "stock_return_home": 0x24F68,
+     "stock_update_battery": 0x23ED8,
++    "stock_glyph_desc": 0x18F54,
++    "stock_glyph_bitmap": 0x18E24,
+ }
+ 
+ 
+@@ -189,7 +197,7 @@
+     candidate[offset:offset + 3] = instruction.to_bytes(3, "little")
+ 
+ 
+-def build(prefix, work, stock, reference, working, office, header):
++def build(prefix, work, stock, reference, working, office, header, authored):
+     verify_retirements(stock, reference)
+     compile_c(prefix, work, "handheld")
+     symbols = link(prefix, work)
+@@ -242,12 +250,12 @@
+     office_changes = [range(start, end) for start, end in regions.values()]
+     office_changes.extend(range(offset, offset + 3) for offset in (SET_TEXT_CALL, REPORT_CALL, FRESH_CALL, BATTERY_CALL))
+     office_changes.extend(range(slot, slot + 4) for slot, _, _, _, _ in RETIRED_PAGES.values())
+-    for name, baseline in (("Working stock operations", working), ("Office", office), ("Activities header", header)):
++    for name, baseline in (("Working stock operations", working), ("Office", office), ("Activities header", header), ("deployed revision 4", authored)):
+         require(len(baseline) == len(candidate) and
+                 all(old == new or any(i in region for region in office_changes)
+                     for i, (old, new) in enumerate(zip(baseline, candidate))),
+                 f"Unexpected difference outside the approved {name} diff")
+-    print("Compact Activities header diff verified. No widened flash span or newly retired stock region.")
++    print("Deployed revision 4 diff verified. No widened flash span or newly retired stock region.")
+     return candidate, symbols
+ 
+ 
+@@ -319,7 +327,7 @@
+                   "-monitor", "none", "-serial", "none", "-semihosting",
+                   "-device", "loader,file=menu.elf,cpu-num=0"], cwd=work, timeout=10)
+     require(not status.returncode, f"Xtensa fixture stopped with assertion code {status.returncode}")
+-    print("Xtensa fixture passed: authored navigation, action isolation, stock battery, exact splash and panel flush")
++    print("Xtensa fixture passed: authored geometry, glyph routing, navigation, action isolation, battery, splash and stock flush")
+ 
+ 
+ def load(path, zip_hash, dsp_hash, *, only_dsp=False):
+@@ -345,6 +353,9 @@
+     parser.add_argument("--device-package", type=Path, required=True)
+     parser.add_argument("--package-sha256", required=True)
+     parser.add_argument("--coverage", type=Path)
++    parser.add_argument("--deployed-r4", type=Path, required=True)
++    parser.add_argument("--icon-catalog", type=Path, required=True)
++    parser.add_argument("--render-dir", type=Path)
+     args = parser.parse_args()
+     if args.output:
+         require(args.output.name.endswith(".OFFLINE.zip"), "Use a new .OFFLINE.zip output path")
+@@ -354,14 +365,24 @@
+     working = load(args.working_stock_ops, WORKING_ZIP_SHA, WORKING_DSP_SHA, only_dsp=True)
+     office = load(args.office_baseline, OFFICE_ZIP_SHA, OFFICE_DSP_SHA, only_dsp=True)
+     header = load(args.header_baseline, HEADER_ZIP_SHA, HEADER_DSP_SHA, only_dsp=True)
++    authored = load(args.deployed_r4, AUTHORED_ZIP_SHA, AUTHORED_DSP_SHA, only_dsp=True)
++    with ZipFile(args.stock_v48) as archive:
++        resources = archive.read("RES.bin")
++    require(sha256(resources).hexdigest() == STOCK_RES_SHA, "Unexpected stock resource digest")
++    raw = args.device_package.read_bytes()
+     with TemporaryDirectory(prefix="authored-menu-proof-") as directory:
+         work = Path(directory)
+-        coverage = compile_package(args.device_package.read_bytes(), args.package_sha256, stock, work)
++        coverage = compile_package(raw, args.package_sha256, stock, work)
++        render = make_layout(raw, args.icon_catalog.read_bytes(), stock, resources, work)
++        coverage["visuals"] = render[-1]
++        coverage["visuals"]["physical_only_icons"] = coverage.pop("icons")["physical_only"]
+         prepare(args.approved_png, work)
+-        candidate, symbols = build(prefix, work, stock, reference, working, office, header)
++        candidate, symbols = build(prefix, work, stock, reference, working, office, header, authored)
+         run([f"{prefix}-size", "-A", "handheld.o"], cwd=work, check=True)
+         print((work / "handheld.su").read_text(), flush=True)
+         smoke(prefix, work, candidate, symbols)
++    if args.render_dir:
++        linked_renders(candidate, symbols, render, stock, args.render_dir)
+     if args.coverage:
+         with args.coverage.open("x") as report:
+             json.dump(coverage, report, indent=2)
+--- a/firmware/dsp-v48-native-menu/handheld.c
++++ b/firmware/dsp-v48-native-menu/handheld.c
+@@ -7,11 +7,9 @@
+ enum { ENTRY_VIEW = 0, LOCAL_BACK = 255, STOCK_POWER_KEYS = 0x4050 };
+ 
+ struct screen {
+-    const char *title, *readouts;
+-    const char *tiles[4], *captions[4];
++    const char *title;
+     uint8_t destinations[4], soft[4];
+     uint8_t hard_back, count, cursor, parent, parent_focus;
+-    uint8_t has_actions;
+ };
+ 
+ #include "authored_menu.inc"
+@@ -53,22 +51,25 @@
+     PANEL = NATIVE_RGB565(0x10a2), FOCUS = NATIVE_RGB565(0xd772),
+     FOCUS_TEXT = NATIVE_RGB565(0x1922), PRIMARY = NATIVE_RGB565(0xf79d),
+     SECONDARY = NATIVE_RGB565(0xadb5),
+-    TITLE_CHILD = 2, MODE_CHILD, FEEDBACK_CHILD, FIRST_SLOT_CHILD,
+-    READOUT_CHILD = FIRST_SLOT_CHILD + 4, FIRST_FOOTER_CHILD, SPLASH_CHILD = READOUT_CHILD,
++    FIRST_WIDGET_CHILD = 2, FEEDBACK_CHILD = 4, SPLASH_CHILD = 9, MENU_END = 14,
++    RIGHT_ALIGN = 3,
+     SPLASH_VISIBLE = 1, SPLASH_SHOWN = 2, IMAGE_DELETE = 0x21,
+     SPLASH_NAVY = NATIVE_RGB565(0x08a5),
+     BATTERY_LOW = NATIVE_RGB565(0xfe93),
+ };
+ 
+-enum { TILE = NATIVE_RGB565(0x1903), TILE_RADIUS = 5 };
+-
+-extern const uint8_t stock_compact_font[];
++enum { TILE_FILL = NATIVE_RGB565(0x1903), STEP_FILL = NATIVE_RGB565(0x2144),
++       OUTLINE = NATIVE_RGB565(0x31e7), TILE_RADIUS = 5 };
++
++extern const uint8_t stock_compact_font[], stock_menu_font[];
+ extern struct stock_label *stock_label_create(void *parent);
+ extern void stock_set_position(void *object, int x, int y);
+ extern void stock_set_size(void *object, int width, int height);
+ extern void stock_add_flag(void *object, unsigned flag);
+ extern void stock_clear_flag(void *object, unsigned flag);
+ extern void stock_bg_color(void *object, uint16_t rgb565, unsigned selector);
++extern void stock_border_color(void *object, uint16_t rgb565, unsigned selector);
++extern void stock_border_width(void *object, int width, unsigned selector);
+ extern void stock_bg_opacity(void *object, uint8_t opacity, unsigned selector);
+ extern void stock_text_color(void *object, uint16_t rgb565, unsigned selector);
+ extern void stock_text_font(void *object, const void *font, unsigned selector);
+@@ -181,49 +182,87 @@
+     }
+ }
+ 
++#include "visual_font.inc"
++#include "visual_layout.inc"
++
++enum { FIRST_ICON = 0xe100, ICON_COUNT = sizeof icon_glyphs / sizeof *icon_glyphs - 1 };
++
++extern bool stock_glyph_desc(const void *, void *, uint32_t, uint32_t);
++extern const uint8_t *stock_glyph_bitmap(const void *, uint32_t);
++
++static const struct native_cmap icon_map = {
++    FIRST_ICON, ICON_COUNT, 1, NULL, NULL, 0, 2
++};
++static const struct native_font_data icon_data = {
++    icon_pixels, icon_glyphs, &icon_map, NULL, (4u << 25) | (1u << 16), NULL
++};
++
++static bool icon_character(uint32_t character)
++{
++    return character - FIRST_ICON < ICON_COUNT;
++}
++
++static bool describe_glyph(const void *font, void *result, uint32_t character, uint32_t next)
++{
++    return stock_glyph_desc(icon_character(character) ? font : stock_compact_font, result, character, next);
++}
++
++static const uint8_t *glyph_bitmap(const void *font, uint32_t character)
++{
++    return stock_glyph_bitmap(icon_character(character) ? font : stock_compact_font, character);
++}
++
++const struct native_font authored_font = {
++    describe_glyph, glyph_bitmap, 16, 3, 0, &icon_data, NULL, NULL
++};
++const struct native_font spotlight_font = {
++    describe_glyph, glyph_bitmap, 30, 4, 0, &icon_data, NULL, NULL
++};
++
+ static void draw(struct stock_label *label)
+ {
+     void *container = stock_nodev.container;
+-    const struct screen *screen = &screens[handheld_state.view];
+-    struct stock_label *title = stock_get_child(container, TITLE_CHILD);
+-    struct stock_label *mode = stock_get_child(container, MODE_CHILD);
+-    struct stock_label *battery = stock_get_child(container, FEEDBACK_CHILD);
+-    struct stock_label *readouts = stock_get_child(container, READOUT_CHILD);
+-    if (!title || !mode || !battery) {
+-        stock_set_text(label, screen->title);
+-        return;
+-    }
+-    place(title, screen->title, 14, 22, 174, 18);
+-    if (screen->has_actions)
+-        place(mode, "Actions unavailable", 14, 50, 212, 20);
+-    else
+-        stock_add_flag(mode, HIDDEN);
+-    draw_battery(battery);
+-    if (readouts) {
+-        if (screen->readouts)
+-            place(readouts, screen->readouts, 14, screen->count ? 209 : 83, 212, 64);
+-        else
+-            stock_add_flag(readouts, HIDDEN);
+-    }
+-    for (unsigned i = 0; i < 4; ++i) {
+-        struct stock_label *tile = stock_get_child(container, FIRST_SLOT_CHILD + i);
+-        struct stock_label *footer = stock_get_child(container, FIRST_FOOTER_CHILD + i);
+-        if (tile) {
+-            if (i < screen->count) {
+-                bool focused = screen->cursor && i == handheld_state.focus;
+-                stock_bg_color(tile, focused ? FOCUS : TILE, MAIN);
+-                stock_text_color(tile, focused ? FOCUS_TEXT : PRIMARY, MAIN);
+-                place(tile, screen->tiles[i], i & 1 ? 123 : 14, i & 2 ? 145 : 78, 103, 58);
+-            } else {
+-                stock_add_flag(tile, HIDDEN);
+-            }
+-        }
+-        if (footer) {
+-            if (screen->captions[i])
+-                place(footer, screen->captions[i], ((i << 4) - i) * 4 + 1, 274, 58, 46);
+-            else
+-                stock_add_flag(footer, HIDDEN);
+-        }
++    unsigned view = handheld_state.view;
++    const struct visual_page *page = &visual_pages[view];
++    unsigned i = 0;
++    for (unsigned child = FIRST_WIDGET_CHILD; child < MENU_END; ++child) {
++        struct stock_label *widget = stock_get_child(container, child);
++        if (!widget) {
++            if (child == FIRST_WIDGET_CHILD)
++                stock_set_text(label, screens[view].title);
++            break;
++        }
++        if (child == FEEDBACK_CHILD) {
++            draw_battery(widget);
++            continue;
++        }
++        if (i >= page->count) {
++            stock_add_flag(widget, HIDDEN);
++            continue;
++        }
++        const struct widget *item = &page->widgets[i++];
++        unsigned style = item->style;
++        bool tile = style == TILE, step = style == STEP, caption = style == CAPTION || style == DISABLED;
++        bool focused = screens[view].cursor && (tile || step) && item->focus == handheld_state.focus;
++        bool filled = tile || step || caption;
++        const void *font = style == TITLE || style == VALUE ? (const void *)stock_menu_font :
++                           style == SPOTLIGHT ? (const void *)&spotlight_font : &authored_font;
++        unsigned ink = style == MARK ? FOCUS :
++                       tile && focused ? FOCUS_TEXT :
++                       style == TITLE || tile || style == CAPTION ? PRIMARY : SECONDARY;
++        stock_text_font(widget, font, MAIN);
++        stock_text_color(widget, ink, MAIN);
++        stock_text_align(widget, style == END ? RIGHT_ALIGN : tile || step || caption ||
++                         style == CENTER || style == SPOTLIGHT ? CENTER_ALIGN : LEFT_ALIGN, MAIN);
++        stock_bg_opacity(widget, filled ? 255 : 0, MAIN);
++        if (filled)
++            stock_bg_color(widget, tile && focused ? FOCUS : step ? STEP_FILL : TILE_FILL, MAIN);
++        stock_border_width(widget, step ? (focused ? 2 : 1) : 0, MAIN);
++        if (step)
++            stock_border_color(widget, focused ? FOCUS : OUTLINE, MAIN);
++        stock_radius(widget, tile || step ? TILE_RADIUS : 0, MAIN);
++        stock_pad_top(widget, item->top_pad, MAIN);
++        place(widget, item->text, item->x, item->y, item->w, item->h);
+     }
+ }
+ 
+@@ -280,19 +319,11 @@
+ 
+ static void add_decoration(void *container)
+ {
+-    for (unsigned i = 0; i < 5; ++i) {
+-        struct stock_label *child = stock_label_create(container);
+-        if (!child)
++    for (unsigned child = SPLASH_CHILD; child < MENU_END; ++child) {
++        struct stock_label *label = stock_label_create(container);
++        if (!label)
+             return;
+-        stock_text_font(child, stock_compact_font, MAIN);
+-        stock_text_color(child, SECONDARY, MAIN);
+-        stock_text_align(child, i == 0 ? LEFT_ALIGN : CENTER_ALIGN, MAIN);
+-        if (i) {
+-            stock_bg_color(child, TILE, MAIN);
+-            stock_bg_opacity(child, 255, MAIN);
+-            stock_pad_top(child, 6, MAIN);
+-        }
+-        stock_add_flag(child, HIDDEN);
++        stock_add_flag(label, HIDDEN);
+     }
+ }
+ 
+@@ -468,21 +499,15 @@
+         return;
+     }
+ 
+-    for (unsigned i = TITLE_CHILD; i < FIRST_SLOT_CHILD + 4; ++i) {
++    for (unsigned i = FIRST_WIDGET_CHILD; i < SPLASH_CHILD; ++i) {
+         struct stock_label *child = stock_label_create(container);
+         if (!child) {
+             stock_set_text(label, screens[handheld_state.view].title);
+             return;
+         }
+         stock_add_flag(child, HIDDEN);
+-        stock_text_font(child, stock_compact_font, MAIN);
+-        stock_text_color(child, i == TITLE_CHILD ? PRIMARY : SECONDARY, MAIN);
+-        stock_text_align(child, i < FIRST_SLOT_CHILD ? LEFT_ALIGN : CENTER_ALIGN, MAIN);
+-        if (i >= FIRST_SLOT_CHILD) {
+-            stock_bg_opacity(child, 255, MAIN);
+-            stock_pad_top(child, 13, MAIN);
+-            stock_radius(child, TILE_RADIUS, MAIN);
+-        }
++        if (i == FEEDBACK_CHILD)
++            stock_text_font(child, stock_compact_font, MAIN);
+     }
+ 
+     void *icon = stock_get_child(container, 0);
+--- a/firmware/dsp-v48-native-menu/menu.h
++++ b/firmware/dsp-v48-native-menu/menu.h
+@@ -1,5 +1,6 @@
+ #include <stddef.h>
+ #include <stdint.h>
++#include <stdbool.h>
+ 
+ struct page_objects {
+     void *root;
+@@ -33,6 +34,60 @@
+ extern void stock_set_text(struct stock_label *label, const char *text);
+ extern void *stock_get_child(void *parent, int index);
+ 
++enum widget_style { TITLE, MARK, MUTED, VALUE, CENTER, END, TILE, STEP, CAPTION, DISABLED, SPOTLIGHT };
++
++struct widget {
++    const char *text;
++    uint8_t x, w, h, style;
++    uint16_t y;
++    uint8_t focus, top_pad;
++};
++
++struct visual_page {
++    const struct widget *widgets;
++    uint8_t count;
++};
++
++struct native_glyph {
++    uint32_t offset, advance;
++    uint16_t w, h;
++    int16_t x, y;
++};
++
++struct native_cmap {
++    uint32_t start;
++    uint16_t length, first;
++    const void *sparse, *offsets;
++    uint16_t count;
++    uint8_t kind;
++};
++
++struct native_font_data {
++    const uint8_t *pixels;
++    const struct native_glyph *glyphs;
++    const struct native_cmap *map;
++    const void *kerning;
++    uint32_t flags;
++    void *cache;
++};
++
++struct native_font {
++    bool (*describe)(const void *, void *, uint32_t, uint32_t);
++    const uint8_t *(*bitmap)(const void *, uint32_t);
++    uint16_t line_height, baseline;
++    uint32_t decoration;
++    const struct native_font_data *data;
++    const void *fallback, *user;
++};
++
++_Static_assert(sizeof(struct native_glyph) == 16 && sizeof(struct native_cmap) == 20,
++               "retail glyph and cmap records");
++_Static_assert(offsetof(struct native_font, data) == 16 &&
++               offsetof(struct native_font_data, flags) == 16 &&
++               offsetof(struct native_font_data, cache) == 20, "retail LVGL font data offsets");
++
++extern const struct native_font authored_font, spotlight_font;
++
+ #ifdef HANDHELD
+ /* The native menu can use one alignment word cleared at DSP startup. */
+ struct handheld_ram {
+--- a/firmware/dsp-v48-native-menu/smoke.c
++++ b/firmware/dsp-v48-native-menu/smoke.c
+@@ -64,7 +64,8 @@
+     struct stock_label label;
+     char text[192];
+     int x, y, w, h;
+-    unsigned hidden, bg, opacity, fg, align, pad_top, pad_left, radius;
++    unsigned hidden, bg, opacity, fg, align, pad_top, pad_left, radius, border_color, border_width;
++    const void *font;
+     const struct image_desc *image;
+     void (*on_delete)(const struct stock_event *);
+     const void *delete_data;
+@@ -174,6 +175,7 @@
+     }
+     struct layout_label *item = &layout_labels[spec.count >= 2 ? spec.count - 2 : 0];
+     item->image = NULL;
++    item->font = NULL;
+     item->on_delete = NULL;
+     item->delete_data = NULL;
+     item->hidden = 0;
+@@ -391,15 +393,34 @@
+ void fixture_text_font(void *object, const void *font, unsigned selector)
+ {
+     struct layout_label *child = layout_child(object, selector);
+-#ifdef HANDHELD_POLISH
+-    (void)child;
+-    const void *expected = stock_compact_font;
+-#else
+-    (void)child;
+-    const void *expected = stock_menu_font;
+-#endif
+-    if (font != expected)
+-        ++errors;
++    child->font = font;
++    if (font != stock_compact_font && font != stock_menu_font &&
++        font != &authored_font && font != &spotlight_font)
++        ++errors;
++}
++
++bool fixture_glyph_desc(const void *font, void *result, uint32_t code, uint32_t next)
++{
++    (void)next;
++    if (font == stock_compact_font)
++        return code == 'A';
++    const struct native_font_data *format = ((const struct native_font *)font)->data;
++    unsigned index = code - format->map->start;
++    if (index >= format->map->length || format->flags != ((4u << 25) | (1u << 16)) ||
++        format->kerning || format->cache || format->map->kind != 2)
++        return false;
++    *(const struct native_glyph **)result = &format->glyphs[index + format->map->first];
++    return true;
++}
++
++const uint8_t *fixture_glyph_bitmap(const void *font, uint32_t code)
++{
++    const struct native_glyph *glyph = NULL;
++    if (!fixture_glyph_desc(font, &glyph, code, 0))
++        return NULL;
++    if (font == stock_compact_font)
++        return stock_compact_font;
++    return ((const struct native_font *)font)->data->pixels + glyph->offset;
+ }
+ 
+ #define SET_STYLE(suffix, member) \
+@@ -407,6 +428,8 @@
+     { layout_child(object, selector)->member = value; }
+ SET_STYLE(text_color, fg)
+ SET_STYLE(text_align, align)
++SET_STYLE(border_color, border_color)
++SET_STYLE(border_width, border_width)
+ SET_STYLE(pad_top, pad_top)
+ SET_STYLE(radius, radius)
+ #endif
+@@ -774,42 +797,60 @@
+ }
+ 
+ struct screen {
+-    const char *title, *readouts;
+-    const char *tiles[4], *captions[4];
++    const char *title;
+     uint8_t destinations[4], soft[4];
+-    uint8_t hard_back, count, cursor, parent, parent_focus, has_actions;
++    uint8_t hard_back, count, cursor, parent, parent_focus;
+ };
+ #include "authored_menu.inc"
+ 
++#include "visual_layout.inc"
++
+ static int check_frame(unsigned view, unsigned focus)
+ {
+-    const struct screen *screen = &screens[view];
+-    struct layout_label *title = &layout_labels[0];
+-    struct layout_label *status = &layout_labels[1];
+-    struct layout_label *slots = &layout_labels[3];
+-    struct layout_label *readouts = &layout_labels[7];
+-    struct layout_label *footer = &layout_labels[8];
+-    CHECK(equal(title->text, screen->title) && geometry(title, 14, 22, 174, 18));
+-    CHECK(status->hidden == !screen->has_actions);
+-    if (screen->readouts)
+-        CHECK(equal(readouts->text, screen->readouts) && !readouts->hidden);
+-    else
+-        CHECK(readouts->hidden);
+-    for (unsigned i = 0; i < 4; ++i) {
+-        if (screen->tiles[i]) {
+-            CHECK(equal(slots[i].text, screen->tiles[i]) &&
+-                  geometry(&slots[i], i & 1 ? 123 : 14, i & 2 ? 145 : 78, 103, 58));
+-            CHECK(color_matches(slots[i].bg, screen->cursor && i == focus ? 0xd772 : 0x1903));
++    const struct visual_page *page = &visual_pages[view];
++    unsigned i = 0;
++    for (unsigned slot = 0; slot < 12; ++slot) {
++        if (slot == 2)
++            continue;
++        const struct layout_label *label = &layout_labels[slot];
++        if (i >= page->count) {
++            CHECK(label->hidden);
++            continue;
++        }
++        const struct widget *item = &page->widgets[i++];
++        CHECK(equal(label->text, item->text) && geometry(label, item->x, item->y, item->w, item->h));
++        CHECK(item->x + item->w <= 240 && item->y + item->h <= 320);
++        CHECK(label->pad_top == item->top_pad);
++        bool focused = screens[view].cursor && focus == item->focus;
++        if (item->style == TITLE || item->style == VALUE)
++            CHECK(label->font == stock_menu_font);
++        else if (item->style == SPOTLIGHT)
++            CHECK(label->font == &spotlight_font && label->align == 2);
++        else
++            CHECK(label->font == &authored_font);
++        if (item->style == TILE)
++            CHECK(color_matches(label->bg, focused ? 0xd772 : 0x1903));
++        if (item->style == STEP) {
++            CHECK(color_matches(label->fg, 0xadb5) &&
++                  color_matches(label->border_color, focused ? 0xd772 : 0x31e7));
++            CHECK(label->border_width == (focused ? 2u : 1u));
+         } else {
+-            CHECK(slots[i].hidden);
++            CHECK(!label->border_width);
+         }
+-        if (screen->captions[i])
+-            CHECK(equal(footer[i].text, screen->captions[i]) &&
+-                  geometry(&footer[i], i * 60 + 1, 274, 58, 46));
+-        else
+-            CHECK(footer[i].hidden);
+-    }
+-    CHECK(sent == 0);
++        if (item->style == END)
++            CHECK(label->align == 3);
++        if ((uint8_t)item->text[0] == 0xee) {
++            uint32_t code = 0xe000u | ((uint8_t)item->text[1] & 63u) << 6 |
++                           ((uint8_t)item->text[2] & 63u);
++            const struct native_font *font = label->font;
++            const struct native_glyph *glyph = NULL;
++            CHECK(font->describe(font, &glyph, code, 0));
++            CHECK(glyph && glyph->w > 0 && glyph->h > 0);
++            CHECK(font->bitmap(font, code) == font->data->pixels + glyph->offset);
++        }
++    }
++    CHECK(authored_font.bitmap(&authored_font, 'A') == stock_compact_font);
++    CHECK(i == page->count && sent == 0 && errors == 0);
+     return 0;
+ }
+ 
+--- a/firmware/dsp-v48-native-menu/smoke.S
++++ b/firmware/dsp-v48-native-menu/smoke.S
+@@ -163,8 +163,12 @@
+ trampoline stock_clear_flag, stock_clear_flag, fixture_clear_flag
+ trampoline stock_bg_color, stock_bg_color, fixture_bg_color
+ trampoline stock_bg_opacity, stock_bg_opacity, fixture_bg_opacity
++trampoline stock_border_color, stock_border_color, fixture_border_color
++trampoline stock_border_width, stock_border_width, fixture_border_width
+ trampoline stock_text_color, stock_text_color, fixture_text_color
+ trampoline stock_text_font, stock_text_font, fixture_text_font
++trampoline stock_glyph_desc, stock_glyph_desc, fixture_glyph_desc
++trampoline stock_glyph_bitmap, stock_glyph_bitmap, fixture_glyph_bitmap
+ trampoline stock_text_align, stock_text_align, fixture_text_align
+ trampoline stock_pad_top, stock_pad_top, fixture_pad_top
+ trampoline stock_radius, stock_radius, fixture_radius
+--- a/firmware/dsp-v48-native-menu/authored.py
++++ b/firmware/dsp-v48-native-menu/authored.py
+@@ -224,12 +224,10 @@
+     for page in ids:
+         title, tiles, captions, lines, dpad, links, soft, hard_back, actions = parsed[page]
+         parent, focus = parents[page]
+-        emitted.append("    {" + ", ".join((c_string(title), c_string("\n".join(lines) or None),
+-                        "{" + ", ".join(map(c_string, tiles or [None])) + "}",
+-                        "{" + ", ".join(map(c_string, captions)) + "}",
++        emitted.append("    {" + ", ".join((c_string(title),
+                         "{" + ", ".join(map(str, links or [0])) + "}",
+                         "{" + ", ".join(map(str, soft)) + "}",
+-                        str(hard_back), str(len(tiles)), str(int(dpad == "cursor")), str(parent), str(focus), str(int(actions)))) + "},")
++                        str(hard_back), str(len(tiles)), str(int(dpad == "cursor")), str(parent), str(focus))) + "},")
+     (work / "authored_menu.inc").write_text("static const struct screen screens[] = {\n" +
+                                              "\n".join(emitted) + "\n};\n")
+     write_fixture(work, ids, parsed, routes)
+--- /dev/null
++++ b/firmware/dsp-v48-native-menu/visual.py
+@@ -0,0 +1,286 @@
++"""Compile the exact saved menu's 240×320 presentation and its Lucide glyphs."""
++
++import json
++from hashlib import sha256
++from io import BytesIO
++from struct import unpack_from
++
++from PIL import Image, ImageDraw
++from playwright.sync_api import sync_playwright
++
++from authored import c_string, check
++from encode_full_splash import c_array
++
++PACKAGE_SHA = "211cc72f83e5c56a90981caf06877635f631d14ce55550f9be328c1b1cb916d9"
++CATALOG_SHA = "1ee002143163891b26e8d892cbc1577ffd473ad9128a41cbf67b41717e596469"
++FIRST_ICON = 0xE100
++PALETTE = dict(panel=0x10A2, tile=0x1903, step=0x2144, lime=0xD772, ink=0x1922,
++               primary=0xF79D, secondary=0xADB5, rule=0x31E7)
++
++# Style indices also define the expected stock label calls used by the Xtensa fixture.
++TITLE, MARK, MUTED, VALUE, CENTER, END, TILE, STEP, CAPTION, DISABLED, SPOTLIGHT = range(11)
++
++
++def glyphs(frame, base, descriptor, height, baseline, cmap_index):
++    bitmap, metrics, maps = unpack_from("<III", frame, descriptor)
++    start, count, first, *_, kind, _ = unpack_from("<IHHIIHBB", frame, maps - base + 20 * cmap_index)
++    check((start, count, kind) == (32, 95, 2), "unexpected stock font character map")
++    faces = {}
++    for i in range(count):
++        index, advance, w, h, x, y = unpack_from("<IIHHhh", frame, metrics - base + 16 * (first + i))
++        raw = frame[bitmap - base + index: bitmap - base + index + (w * h + 1) // 2]
++        pixels = bytes((b >> shift & 15) * 17 for b in raw for shift in (4, 0))
++        shape = Image.frombytes("L", (w, h), pixels[:w * h]) if w and h else None
++        faces[chr(start + i)] = (advance, shape, x, height - baseline - h - y)
++    return faces
++
++
++def font_faces(stock, resources):
++    # Retail initialization selects module 1 + 4 at 0x20100000 for the menu face.
++    assert unpack_from("<I", stock, 0x6463C)[0] == 0x20100000
++    assert unpack_from("<I", stock, 0x25DBC)[0] == 0x20060374
++    assert unpack_from("<HH", stock, 0x6037C) == (39, 12)
++    assert unpack_from("<I", resources, 4)[0] == 0x2026CC6C
++    assert unpack_from("<I", stock, 0x60A80)[0] == 0x200644A0
++    return (glyphs(stock, 0x20000000, 0x644A0, 16, 3, 0),
++            glyphs(resources, 0x20100000, 0x16CC6C, 39, 12, 1))
++
++
++def raster_icons(catalog, used):
++    check(sha256(catalog).hexdigest() == CATALOG_SHA, "unexpected Lucide catalog")
++    source = json.loads(catalog)
++    check(source["viewBox"] == [0, 0, 24, 24] or source["viewBox"] == "0 0 24 24",
++          "unexpected icon viewport")
++    paths = {icon["id"]: icon["paths"] for icon in source["icons"]}
++    icons = {}
++    with sync_playwright() as p:
++        browser = p.chromium.launch()
++        page = browser.new_page(viewport={"width": 112, "height": 112})
++        for key, size in used:
++            inset = "".join(f'<path d="{d}"/>' for d in paths[key])
++            page.set_content(
++                '<body style="margin:0"><svg xmlns="http://www.w3.org/2000/svg" '
++                'width="112" height="112" viewBox="0 0 24 24" fill="none" stroke="black" '
++                f'stroke-width="{source["strokeWidth"]}" stroke-linecap="round" '
++                f'stroke-linejoin="round">{inset}</svg></body>')
++            data = page.locator("svg").screenshot(omit_background=True, animations="disabled")
++            alpha = Image.open(BytesIO(data)).getchannel("A").resize((size, size), Image.Resampling.LANCZOS)
++            mask = alpha.point(lambda x: (x * 15 + 127) // 255 * 17)
++            assert mask.getbbox() and size % 2 == 0
++            icons[key, size] = mask
++        browser.close()
++    return icons
++
++
++def font_include(icons):
++    data, table = bytearray(), ["    {0},"]
++    for (_, size), mask in icons.items():
++        start = len(data)
++        x, y, right, bottom = mask.getbbox()
++        ofs_y = (1 if size == 24 else -2) + size - bottom
++        values = list(mask.crop((x, y, right, bottom)).get_flattened_data())
++        if len(values) & 1:
++            values.append(0)
++        data.extend((a // 17 << 4) | b // 17 for a, b in zip(values[::2], values[1::2]))
++        table.append(f"    {{{start}, {size << 4}, {right-x}, {bottom-y}, {x}, {ofs_y}}},")
++    return c_array("icon_pixels", data) + ("\nstatic const struct native_glyph icon_glyphs[] = {\n" +
++                                           "\n".join(table) + "\n};\n")
++
++
++def make_layout(raw, catalog, stock, resources, work):
++    check(sha256(raw).hexdigest() == PACKAGE_SHA, "the visual bench is pinned to saved revision 4")
++    package = json.loads(raw)
++    pages = {int(i): entry for i, entry in package["pages"].items()}
++    order = [package["entry"], *sorted(pages.keys() - {package["entry"]})]
++    compact, large = font_faces(stock, resources)
++    used = {}
++
++    def mark(icon, size=14):
++        if icon is None:
++            return ""
++        return used.setdefault((icon, size), chr(FIRST_ICON + len(used)))
++
++    def reading(field):
++        return mark(field.get("icon")) + field["label"]
++
++    def width(text):
++        return sum((compact[c][0] + 15) // 16 if c in compact else
++                   next(size for (_, size), ch in used.items() if c == ch)
++                   for c in text)
++
++    def wrap(text, limit):
++        if width(text) <= limit:
++            return text
++        for i, char in reversed(list(enumerate(text))):
++            if char == " " and max(width(text[:i]), width(text[i + 1:])) <= limit:
++                return text[:i] + "\n" + text[i + 1:]
++        check(False, f"tile does not fit: {text!r}")
++
++    layouts = {}
++    for key in order:
++        page = pages[key]
++        widgets = []
++
++        def add(text, x, y, w, h, style, index=0):
++            check(len(widgets) < 11 and x+w <= 240 and y+h <= 320, f"page {key} widget bounds")
++            if style in (TITLE, VALUE):
++                check(sum((large[c][0] + 15) // 16 for c in text) <= w, f"page {key} large font fit")
++            else:
++                available = w - (6 if style == TILE else 0)
++                check(all(width(line) <= available for line in text.split("\n")), f"page {key} line fit: {text!r}")
++            widgets.append((text, x, y, w, h, style, index))
++
++        icon = mark(page.get("icon"))
++        if icon:
++            add(page["title"], 35, 6, 153, 39, TITLE)
++            add(icon, 14, 19, 17, 16, MARK)
++        else:
++            add(page["title"], 14, 6, 174, 39, TITLE)
++        fields = {entry["kind"]: entry for entry in page["fields"].values()}
++        presentation = page.get("presentation")
++        if presentation == "climate":
++            add(reading(fields["room_temperature"]), 14, 78, 212, 16, MUTED)
++            add("Unavailable", 14, 92, 212, 39, VALUE)
++            # The exact export pins these four inert authored items. Their targets stay in HA.
++            for i, role in enumerate(("heat_target", "cool_target")):
++                y = 142 if i == 0 else 196
++                add(reading(fields[role]) + "\nUnavailable", 14, y + 5, 100, 36, MUTED)
++                for j in range(2):
++                    tile = page["items"][2 * i + j]
++                    add(mark(tile["icon"], 16), 114 if j == 0 else 172, y, 54, 44, STEP, 2 * i + j)
++        elif presentation == "tv":
++            add(reading(fields["tv_input"]), 14, 78, 212, 16, MUTED)
++            add(mark(page["icon"], 24), 106, 94, 28, 30, SPOTLIGHT)
++            add("Unavailable", 14, 123, 212, 16, CENTER)
++            display = reading(fields["tv_power"])
++            sound = mark(fields["tv_volume"]["icon"]) + fields["tv_volume"]["label"] + " / "
++            sound += mark(fields["tv_mute"]["icon"]) + fields["tv_mute"]["label"]
++            add(display + "\n\n" + sound, 14, 157, 168, 48, MUTED)
++            add("--\n\n--", 184, 157, 42, 48, END)
++        else:
++            if page["dpad"] == "cursor":
++                add("Menu mode", 14, 50, 174, 16, MUTED)
++            for i, item in enumerate(page["items"]):
++                add(wrap(reading(item), 97), 123 if i & 1 else 14, 145 if i & 2 else 78,
++                    103, 49, TILE, i)
++        for i in range(4):
++            control = page["controls"].get(f"soft_{i+1}")
++            if control:
++                caption = chr(65 + i) + " " + mark(control.get("icon")) + "\n" + control["label"]
++                add(caption, 60*i+1, 274, 58, 46, DISABLED if control.get("action") else CAPTION)
++        layouts[key] = widgets
++    stock_icons = raster_icons(catalog, used)
++    (work / "visual_font.inc").write_text(font_include(stock_icons))
++    layout_src = []
++    for key in order:
++        layout_src.append(f"static const struct widget page_{key}[] = {{")
++        for text, x, y, w, h, style, index in layouts[key]:
++            pad = (h - 16 * (text.count("\n") + 1)) // 2 if style == TILE else (
++                14 if style == STEP else 6 if style in (CAPTION, DISABLED) else 0)
++            layout_src.append(f"    {{{c_string(text)}, {x}, {w}, {h}, {style}, {y}, {index}, {pad}}},")
++        layout_src.append("};")
++    layout_src.append("static const struct visual_page visual_pages[] = {")
++    layout_src.extend(f"    {{page_{key}, sizeof page_{key} / sizeof *page_{key}}}," for key in order)
++    layout_src.append("};\n")
++    (work / "visual_layout.inc").write_text("\n".join(layout_src))
++    report = {"layout_sha256": PACKAGE_SHA, "catalog_sha256": CATALOG_SHA,
++              "raster_glyphs": [{"id": name, "size": size} for name, size in used],
++              "maximum_new_labels": max(map(len, layouts.values())) + 1}
++    return order, layouts, compact, large, used, stock_icons, report
++
++
++def native_color(rgb565):
++    return tuple(round((rgb565 >> shift & hi) * 255 / hi)
++                 for shift, hi in ((11, 31), (5, 63), (0, 31)))
++
++
++def linked_renders(dsp, symbols, render, stock, out):
++    """Paint the linked labels with the pinned native glyphs and RGB565 geometry."""
++    order, layouts, compact, large, used, icons, _ = render
++    base = 0x20000000
++
++    def read(fmt, address):
++        offset = address - base
++        assert 0 <= offset < len(dsp)
++        return unpack_from(fmt, dsp, offset)
++
++    authored_record = read("<IIHHIIII", symbols["authored_font"])
++    spotlight_record = read("<IIHHIIII", symbols["spotlight_font"])
++    assert authored_record[:5] == (symbols["describe_glyph"], symbols["glyph_bitmap"], 16, 3, 0)
++    assert spotlight_record[:5] == (*authored_record[:2], 30, 4, 0)
++    assert authored_record[5:] == spotlight_record[5:] == (symbols["icon_data"], 0, 0)
++    bitmap, metrics, cmap, kern, flags, cache = read("<6I", authored_record[5])
++    assert (kern, flags, cache) == (0, (4 << 25) | (1 << 16), 0)
++    assert read("<IHHIIHBB", cmap) == (FIRST_ICON, len(used), 1, 0, 0, 0, 2, 0)
++    custom = {}
++    for i, (key, char) in enumerate(used.items(), 1):
++        index, advance, w, h, x, y = read("<IIHHhh", metrics + 16 * i)
++        offset = bitmap - base + index
++        raw = dsp[offset:offset+(w*h+1)//2]
++        pixels = bytes((b >> shift & 15) * 17 for b in raw for shift in (4, 0))
++        shape = Image.frombytes("L", (w, h), pixels[:w*h])
++        canvas = Image.new("L", icons[key].size)
++        top = (26 if key[1] == 24 else 13) - h - y
++        canvas.paste(shape, (x, top - (1 if key[1] == 24 else (15 - key[1]))))
++        assert canvas.tobytes() == icons[key].tobytes(), key
++        custom[char] = (advance, shape, x, top)
++
++    # Use the normal bucket in the same stock report range observed on the spare.
++    battery = "\uf241"
++    bmap, bmetrics, bcmap = unpack_from("<III", stock, 0x644A0)
++    sparse_start, _, first, offsets, _, count = unpack_from("<IHHIIH", stock, bcmap-base+20)
++    ids = unpack_from(f"<{count}H", stock, offsets-base)
++    slot = first + ids.index(ord(battery) - sparse_start)
++    index, advance, w, h, x, y = unpack_from("<IIHHhh", stock, bmetrics-base+16*slot)
++    start = bmap-base+index
++    pixels = bytes((b >> shift & 15)*17 for b in stock[start:start+(w*h+1)//2] for shift in (4, 0))
++    compact[battery] = (advance, Image.frombytes("L", (w, h), pixels[:w*h]), x, 13-h-y)
++
++    colors = {role: native_color(value) for role, value in PALETTE.items()}
++
++    def draw_label(screen, label, x, y, w, h, style, pad, focused):
++        is_card = style in (TILE, STEP, CAPTION, DISABLED)
++        if is_card:
++            bg = "lime" if style == TILE and focused else "step" if style == STEP else "tile"
++            stroke = colors["lime" if focused else "rule"] if style == STEP else None
++            ImageDraw.Draw(screen).rounded_rectangle((x, y, x+w-1, y+h-1),
++                radius=5 if style in (TILE, STEP) else 0, fill=colors[bg],
++                outline=stroke, width=2 if focused else 1)
++        ink = ("lime" if style == MARK else "ink"
++               if style == TILE and focused else "primary" if style in (TITLE, TILE, CAPTION)
++               else "secondary")
++        face, line_height = (large, 39) if style in (TITLE, VALUE) else (compact, 30 if style == SPOTLIGHT else 16)
++        for i, line in enumerate(label.split("\n")):
++            glyph_run = [custom[c] if c in custom else face[c] for c in line]
++            width = sum((advance+8)//16 for advance, _, _, _ in glyph_run)
++            pen = (w-width)//2 if is_card or style in (CENTER, SPOTLIGHT) else w-width if style == END else 0
++            for advance, shape, gx, gy in glyph_run:
++                if shape:
++                    py_border = (2 if focused else 1) if style == STEP else 0
++                    px, py = pen + gx, pad + py_border + i*line_height + gy
++                    assert px >= 0 and py >= 0 and px+shape.width <= w and py+shape.height <= h, (
++                        label, (w,h), (px,py), shape.size)
++                    screen.paste(colors[ink], (x+px, y+py, x+px+shape.width, y+py+shape.height), shape)
++                pen += (advance+8)//16
++
++    out.mkdir(mode=0o700)
++    outputs = {}
++    for i, key in enumerate(order):
++        pointer, count = read("<IB", symbols["visual_pages"] + 8*i)
++        widgets = []
++        for j in range(count):
++            address, x, w, h, style, y, focus, pad = read("<IBBBBHBB", pointer + 12*j)
++            start = address-base
++            content = dsp[start:dsp.index(0,start)].decode()
++            widgets.append((content,x,y,w,h,style,focus,pad))
++        assert [widget[:7] for widget in widgets] == layouts[key]
++        screen = Image.new("RGB", (240,320), colors["panel"])
++        draw_label(screen, battery, 198,22,28,18,CENTER,0,False)
++        for label, x, y, w, h, style, focus, pad in widgets:
++            draw_label(screen, label,x,y,w,h,style,pad,key in (1,5) and focus == 0)
++        outputs[key] = screen
++        screen.save(out / f"page-{key}.png")
++    sheet = Image.new("RGB", (4*240+3*12,320), (12,17,15))
++    for i, key in enumerate((1,5,6,7)):
++        sheet.paste(outputs[key], (i*252,0))
++    sheet.save(out / "authored-r4-visual.png")

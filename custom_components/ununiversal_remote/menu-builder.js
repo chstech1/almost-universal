@@ -3,8 +3,27 @@
 const behaviorOf = control => control.action ? "action" : Object.hasOwn(control, "link") ? "link" : control.back ? "back" : "";
 const roleOf = page => page.dpad ?? (page.mode === "device" ? "device" : "none");
 const frame = id => ({ id, focus: null, result: "" });
-const presentations = { climate: "Climate", fan: "Fan", tv: "TV / Video", music: "Music" };
-const climateShortcuts = { up: "heat_up", down: "heat_down", left: "cool_down", right: "cool_up" };
+const presentations = { climate: "Climate", fan: "Fan", tv: "Watch TV", music: "Music",
+  lights: "Room Lights", shades: "Shades & Blinds", scenes: "Scenes" };
+const primaryRoles = { tv: "primary", music: "player", climate: "climate", fan: "fan", lights: "light",
+  shades: "cover", scenes: "scene_1" };
+const keyHints = { up: "↑", down: "↓", left: "←", right: "→", ok: "OK",
+  channel_up: "CH+", channel_down: "CH−" };
+
+function buttonColor(element, color) {
+  if (!color) return;
+  const [red, green, blue] = [1, 3, 5].map((offset, index) => {
+    const value = parseInt(color.slice(offset, offset + 2), 16);
+    const shift = index === 1 ? 2 : 3;
+    const packed = value >> shift;
+    return (packed << shift) | (packed >> (8 - 2 * shift));
+  });
+  const linear = value => value <= 10 ? value / 3294.6 : ((value / 255 + 0.055) / 1.055) ** 2.4;
+  const luminance = 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue);
+  element.dataset.colorOverride = "";
+  element.style.backgroundColor = `rgb(${red}, ${green}, ${blue})`;
+  element.style.color = luminance >= 0.179 ? "#000" : "#fff";
+}
 const defaultTheme = "almost-universal";
 const themeLabels = { panel: "Panel", surface: "Surface", text: "Text", muted: "Muted",
   focus: "Focus", on_focus: "On focus", line: "Line", alert: "Alert" };
@@ -27,11 +46,12 @@ function upgradePage(page) {
 }
 
 export class MenuBuilder {
-  constructor(host, call, states, { draft, revision, schema, handheld }) {
+  constructor(host, call, states, { draft, revision, schema, handheld, device_locations }) {
     this.host = host;
     this.call = call;
     this.states = states;
     this.schema = schema;
+    this.deviceLocations = device_locations ?? {};
     this.icons = new Map((schema.icons ?? []).map(icon => [icon.id, icon]));
     this.revision = revision;
     this.handheld = handheld;
@@ -39,6 +59,7 @@ export class MenuBuilder {
     this.dirty = this.busy = false;
     this.template = "blank";
     this.entities = {};
+    this.starterEntities = {};
     this.workspace = null;
     this.testToken = null;
     this.pressId = 0;
@@ -52,7 +73,44 @@ export class MenuBuilder {
   get stack() { return this.workspace === "preview" ? this.testStack : this.designerStack; }
   get view() { return this.stack.at(-1); }
   get previewId() { return this.view.id; }
-  get previewPage() { return this.draft.pages[this.previewId]; }
+  get previewPage() {
+    const pages = this.draft.pages;
+    if (!this.draft.favorites_enabled) return pages[this.previewId];
+    const id = this.favoritePageId();
+    if (this.previewId === id) {
+      const items = this.favoriteItems();
+      return { title: "Favorites", layout: "list", dpad: items.length ? "cursor" : "none",
+        items, controls: { soft_4: { label: "Back", back: true } } };
+    }
+    const page = pages[this.previewId];
+    if (this.previewId !== this.draft.entry || page.dpad !== "cursor" || !id) return page;
+    let slot = 255;
+    while (page.items.some(item => item.id === slot)) slot--;
+    return { ...page, favorites_row: true,
+      items: [...page.items, { id: slot, label: "Favorites", link: id, favoriteRow: true }] };
+  }
+
+  favoritePageId() {
+    if (Object.keys(this.draft.pages).length >= this.schema.max_pages) return 0;
+    let id = 255;
+    while (this.draft.pages[id]) id--;
+    return id;
+  }
+
+  favoriteItems() {
+    const items = [];
+    for (const ref of this.draft.favorites ?? []) {
+      const [id, slot] = ref.split(":");
+      const page = this.draft.pages[id];
+      if (!page) continue;
+      const item = slot.startsWith("item-");
+      if (item ? page.dpad !== "cursor" : this.schema.dpad_keys.includes(slot) && page.dpad !== "device") continue;
+      const source = item ? page.items?.find(item => item.id === Number(slot.slice(5))) : page.controls[slot];
+      if (source?.action) items.push({ ...source, favoriteRef: ref, id: items.length + 1,
+        label: source.label || this.schema.actions[source.action.kind].label.slice(0, 16) });
+    }
+    return items;
+  }
   get result() { return this.view.result; }
   set result(value) { this.view.result = value; }
 
@@ -103,21 +161,26 @@ export class MenuBuilder {
   showWorkspace(workspace) {
     if (this.workspace === workspace || this.busy) return;
     this.disarm();
+    clearTimeout(this.firmwarePoll);
     this.workspace = workspace;
     this.epoch++;
     const h = this.host;
     for (const button of h.shadowRoot.querySelectorAll("[data-workspace]")) {
       button.setAttribute("aria-pressed", String(button.dataset.workspace === workspace));
     }
-    h.$(".draft-layout").classList.toggle("builder-flow", workspace === "flow");
+    const fullWidth = ["flow", "firmware", "commands"].includes(workspace);
+    h.$(".draft-layout").classList.toggle("builder-flow", fullWidth);
     h.$(".draft-layout").classList.toggle("builder-designer", workspace === "page");
-    h.$(".preview").hidden = workspace === "flow";
+    h.$(".preview").hidden = fullWidth;
     h.$("#preview").textContent = workspace === "page" ? "Page preview" : "Remote preview";
     for (const selector of ["#jump-to-preview", "#jump-to-editor", "#designer-reset"]) {
       h.$(selector).hidden = workspace !== "page";
     }
     h.$("#fields").classList.toggle("designer-fields", workspace === "page");
-    h.$("#editor").textContent = { preview: "Test controls", page: "Page Designer", flow: "Flow Design" }[workspace];
+    h.$("#fields").classList.toggle("firmware-fields", workspace === "firmware");
+    h.$("#editor").textContent = {
+      preview: "Test controls", page: "Page Designer", flow: "Flow Design", commands: "Commands", firmware: "Send-only firmware",
+    }[workspace];
     this.draw();
   }
 
@@ -136,12 +199,9 @@ export class MenuBuilder {
     const connection = handheld.connected ? "Handheld connected"
       : handheld.paired_address ? "Handheld disconnected" : "No paired handset";
     const saved = revision ? `Saved revision ${revision}` : "No saved revision";
-    const acknowledged = handheld.acknowledged_revision == null ? "Handheld upload unavailable"
-      : `Acknowledged revision ${handheld.acknowledged_revision}`;
-    const dispatch = handheld.dispatch_ready ? "Authored actions ready"
-      : !handheld.dispatch_enabled ? "Authored draft dispatch inactive"
-      : handheld.connected ? "Dispatch waiting for pin validation" : "Dispatch waiting for connection";
-    detail.textContent = `Last check · ${connection} · ${saved} · ${acknowledged} · ${dispatch}`;
+    const dispatch = handheld.dispatch_ready ? `Commands active on revision ${handheld.pinned_revision}`
+      : handheld.dispatch_enabled ? "Commands awaiting Bluetooth" : "Commands inactive";
+    detail.textContent = `${connection} · ${saved} · ${dispatch}`;
   }
 
   async refreshHandheldStatus() {
@@ -188,8 +248,9 @@ export class MenuBuilder {
     }
   }
 
-  async save() {
-    await this.withDraft("Saving draft…", async () => {
+  async save(publish = false) {
+    let started = false;
+    await this.withDraft(publish ? "Saving and starting the update…" : "Saving draft…", async () => {
       const { draft, revision } = await this.call("draft_save", { draft: this.draft, revision: this.revision });
       this.draft = draft;
       this.revision = revision;
@@ -198,13 +259,21 @@ export class MenuBuilder {
       this.draw();
       this.showSavedStatus();
       this.refreshHandheldStatus();
+      if (publish) {
+        const status = await this.call("firmware", { operation: "status" });
+        const source = this.firmwareProxy ?? status.proxy_source;
+        await this.call("firmware", { operation: "update", revision, ...(source ? { proxy_source: source } : {}) });
+        started = true;
+      }
     });
+    if (started) this.showWorkspace("firmware");
   }
 
   async reload() {
     if (this.dirty && !window.confirm("Discard unsaved edits and reload the saved draft?")) return;
     await this.withDraft("Loading draft…", async () => {
-      const { draft, revision, handheld } = await this.call("draft_get");
+      const { draft, revision, handheld, device_locations } = await this.call("draft_get");
+      this.deviceLocations = device_locations ?? {};
       this.revision = revision;
       this.showHandheldStatus(revision, handheld);
       this.dirty = false;
@@ -272,7 +341,10 @@ export class MenuBuilder {
     if (Object.keys(this.draft.pages).length >= this.schema.max_pages || id > 255) return;
     await this.withDraft("Creating page…", async () => {
       const page = await this.getTemplate();
-      if (page.presentation) this.upgrade(3);
+      if (page.presentation) {
+        this.upgrade(5);
+        page.template_settings = this.templateSettings(this.template, this.entities, page);
+      }
       this.draft.next_page_id = id + 1;
       this.draft.pages[id] = page.mode && this.draft.version > 1 ? upgradePage(page) : page;
       this.template = "blank";
@@ -286,46 +358,116 @@ export class MenuBuilder {
     this.host.$("#builder-title")?.focus();
   }
 
-  getTemplate() {
-    return this.call("draft_template", { template: this.template, entities: this.entities, interactive: true });
+  templateSettings(template, entities, page) {
+    const entered = Object.fromEntries(Object.entries(entities).filter(([, value]) => value));
+    const primary = entered[primaryRoles[template]];
+    const area = this.deviceLocations[primary]?.area;
+    if (area && entered.volume && ["tv", "music"].includes(template)) {
+      const receivers = this.draft.receivers ??= {};
+      receivers[area] = entered.volume;
+    }
+    return { entities: entered,
+      suggested: [...Object.keys(page.controls), ...(page.items ?? []).map(item => `item-${item.id}`)], overrides: [] };
+  }
+
+  getTemplate(template = this.template, entities = this.entities) {
+    const chosen = { ...entities };
+    const primary = chosen[primaryRoles[template]];
+    const area = this.deviceLocations[primary]?.area;
+    if (["tv", "music"].includes(template) && !Object.hasOwn(chosen, "volume")) {
+      const saved = this.draft.receivers?.[area];
+      const features = Number(this.states()[saved]?.attributes.supported_features ?? 0);
+      if (saved && (features & this.schema.templates[template].roles.volume.feature)) chosen.volume = saved;
+    }
+    return this.call("draft_template", { template, entities: chosen, interactive: true, physical: true });
+  }
+
+  async suggestTemplate() {
+    const request = this.templateRequest = (this.templateRequest ?? 0) + 1;
+    const template = this.template;
+    this.templatePreview = null;
+    const roles = this.schema.templates[template].physical_roles ?? this.schema.templates[template].roles;
+    if (template === "blank" || Object.entries(roles).some(([key, role]) => role.required && !this.entities[key])) return;
+    try {
+      const page = await this.getTemplate();
+      if (request === this.templateRequest && template === this.template) this.templatePreview = page;
+    } catch (error) {
+      if (request === this.templateRequest && template === this.template) this.templatePreview = error.message;
+    }
+    if (request === this.templateRequest && template === this.template) this.draw();
+  }
+
+  async refreshTemplate(page, entities, resetKey = "") {
+    await this.withDraft("Updating suggestions…", async () => {
+      const suggested = await this.getTemplate(page.presentation, entities);
+      const configured = page.template_settings;
+      const overrides = new Set(configured.overrides.filter(key => key !== resetKey));
+      if (resetKey) {
+        if (suggested.controls[resetKey]) page.controls[resetKey] = suggested.controls[resetKey];
+        else delete page.controls[resetKey];
+      } else {
+        for (const key of configured.suggested) {
+          if (!overrides.has(key) && !key.startsWith("item-")) delete page.controls[key];
+        }
+        for (const [key, control] of Object.entries(suggested.controls)) {
+          if (!overrides.has(key) && !page.controls[key]) page.controls[key] = control;
+        }
+      }
+      if (!resetKey && suggested.layout === "list") {
+        const next = new Map(suggested.items.map(item => [item.id, item]));
+        const items = [];
+        for (const item of page.items) {
+          const ref = `item-${item.id}`;
+          if (overrides.has(ref) || !configured.suggested.includes(ref)) items.push(item);
+          else if (next.has(item.id)) items.push(next.get(item.id));
+          next.delete(item.id);
+        }
+        items.push(...[...next.values()].filter(item => !overrides.has(`item-${item.id}`)));
+        page.items = items;
+        page.next_item_id = Math.max(page.next_item_id, suggested.next_item_id);
+      }
+      const settings = this.templateSettings(page.presentation, entities, suggested);
+      page.template_settings = { ...settings, suggested: settings.suggested.filter(key => !overrides.has(key)),
+        overrides: [...overrides] };
+      this.changed();
+      this.draw(resetKey ? "builder-key" : undefined);
+    });
   }
 
   async addTemplateToPage() {
     await this.withDraft("Adding template controls…", async () => {
       const template = await this.getTemplate();
+      this.upgrade(5);
       const page = this.page;
-      let enableCursor = false;
-      if (template.presentation === "climate") {
-        const target = this.entities.climate;
-        const controls = [...Object.values(page.controls), ...(page.items ?? [])];
-        if (controls.some(({ action }) => /^(heat|cool)_(up|down)$/.test(action?.kind) && action.target !== target)) {
-          throw new Error("This page already uses a different thermostat. Choose that thermostat or create a separate Climate page.");
-        }
-        const assignedPad = this.schema.dpad_keys.filter(key => behaviorOf(page.controls[key] ?? {}));
-        enableCursor = !page.presentation && !page.items?.length && roleOf(page) === "device" && assignedPad.length > 0
-          && assignedPad.every(key => climateShortcuts[key] && page.controls[key].action?.kind === climateShortcuts[key]
-            && page.controls[key].action.target === target);
+      if (page.dpad === "cursor" && page.items.length && template.dpad === "device" &&
+          this.schema.dpad_keys.some(key => template.controls[key]?.action)) {
+        throw new Error("This page uses the D-pad to select tiles. Create a separate device page or change its D-pad role.");
       }
-      this.upgrade(3);
+      if (page.dpad === "none" || (!page.items.length && template.dpad === "device")) page.dpad = template.dpad;
       page.presentation ??= template.presentation;
       page.icon ??= template.icon;
       for (const [key, control] of Object.entries(template.controls)) page.controls[key] ??= control;
-      let skipped = 0;
       for (const item of template.items) {
-        if (page.items.some(existing => existing.action?.kind === item.action.kind)) continue;
-        if (page.items.length >= this.schema.max_items || page.next_item_id > 255) {
-          skipped++;
-          continue;
-        }
-        page.items.push({ ...item, id: page.next_item_id++ });
+        if (page.items.length >= this.schema.max_items || page.next_item_id > 255) break;
+        if (!page.items.some(existing => existing.action?.target === item.action?.target))
+          page.items.push({ ...item, id: page.next_item_id++ });
       }
-      if (enableCursor && page.items.length) page.dpad = "cursor";
-      const note = skipped ? " · Screen item limit reached"
-        : enableCursor && page.items.length ? " · Screen cursor enabled. Device-key assignments kept."
-          : page.items.length && roleOf(page) !== "cursor" ? " · Select Screen cursor to use the items" : "";
-      this.changed(`Template added to the draft${note}`);
+      if (template.items.length && page.items.length) { page.layout = template.layout; page.dpad = "cursor"; }
+      this.changed("Template controls added");
       this.draw("builder-merge-template");
     });
+  }
+
+  duplicatePage() {
+    const id = this.nextPageId();
+    if (this.pageOptions().length >= this.schema.max_pages || id > 255) return;
+    const copy = structuredClone(this.page);
+    copy.title = (copy.title || "Page").slice(0, 17).trim() + " copy";
+    this.draft.pages[id] = copy;
+    this.draft.next_page_id = id + 1;
+    this.selectPage(id);
+    this.changed("Page copied. Add it to Home in Flow Design.");
+    this.draw("builder-title");
   }
 
   nextPageId() {
@@ -438,6 +580,193 @@ export class MenuBuilder {
     if (focus) this.host.$(`#${focus}`)?.focus();
   }
 
+  renderFirmware(root, { el, field, button, group, select }) {
+    clearTimeout(this.firmwarePoll);
+    const updateGroup = group("Update the remote");
+    const summary = el("p", this.dirty ? "Save your changes before updating." :
+      this.revision ? `Saved draft revision ${this.revision}` : "Save a draft before updating the remote.");
+    const status = el("output", "Checking compiler status…", { role: "status" });
+    const error = el("output", "", { role: "alert", class: "builder-error" });
+    const apply = button("Update remote", () => request("update"), true);
+    apply.className = "builder-primary";
+    const preflight = button("Check readiness", () => request("preflight"));
+    const bluetoothCheck = button("Check proxy connection", () => request("check_proxy"), true);
+    const rollback = button("Restore previous firmware", () => request("rollback"), true);
+    const check = el("output", "", { role: "status" });
+    const diagnostics = el("details");
+    const history = el("ul");
+    diagnostics.append(el("summary", "Update history"), history);
+    const proxy = select("firmware-proxy", [], "", value => {
+      this.firmwareProxy = value;
+      request("set_proxy");
+    });
+    const adapter = el("details");
+    adapter.append(el("summary", "Bluetooth adapter"), field("Preferred adapter", proxy), bluetoothCheck);
+    updateGroup.append(summary, apply, preflight, status, check, adapter, rollback);
+    root.replaceChildren(updateGroup, diagnostics, error);
+
+    let result = {}, pending = false, requestId = 0, proxies = {}, optionList, statusError;
+    const current = () => this.host.isConnected && this.workspace === "firmware" &&
+      Boolean(status.getClientRects().length);
+    const renderStatus = () => {
+      if (!current()) return;
+      const busy = pending || ["queued", "building", "deploying"].includes(result.status);
+      const source = this.firmwareProxy ?? result.proxy_source ?? "";
+      const options = [["", "Automatic"], ...Object.entries(proxies)];
+      const unavailable = source && !Object.hasOwn(proxies, source);
+      if (unavailable) options.push([source, "Selected proxy unavailable"]);
+      const nextOptions = JSON.stringify(options);
+      if (optionList !== nextOptions) {
+        proxy.replaceChildren(...options.map(([id, name]) => el("option", name, { value: id })));
+        optionList = nextOptions;
+      }
+      proxy.value = source;
+      proxy.disabled = busy;
+      preflight.disabled = busy;
+      bluetoothCheck.disabled = busy || !source || Boolean(unavailable);
+      rollback.disabled = busy || !result.rollback_revision || Boolean(unavailable);
+      rollback.textContent = result.rollback_revision ? `Restore firmware revision ${result.rollback_revision}`
+        : "Restore previous firmware";
+      const historyItems = (result.history ?? []).map(item => el("li",
+        `${new Date(item.when * 1000).toLocaleString()} · Revision ${item.revision} · ${item.detail || item.state}`));
+      history.replaceChildren(...(historyItems.length ? historyItems : [el("li", "No updates recorded.")]));
+      if (result.installed_revision) summary.textContent = `Installed revision ${result.installed_revision} · Saved draft revision ${this.revision}`;
+      apply.disabled = busy || !result.worker_online || !result.stock_present || this.dirty ||
+        !this.revision || this.revision !== result.revision || Boolean(unavailable);
+      const latest = result.history?.[0];
+      const message = pending ? "Checking firmware workspace…" : busy ? result.detail || "Updating firmware…" : [
+        (latest?.operation === "rollback" && latest.detail) || result.deployment_detail || (result.deployment === "interrupted" ? "The firmware update was interrupted." : ""),
+        result.enabled ? "Draft commands are active." : "",
+      ].filter(Boolean).join(" ") || result.detail ||
+        (!result.worker_online ? "Start the Almost Universal Firmware Compiler app." :
+          !result.stock_present ? "Put the original v4.8 ZIP in /share/almost-universal/stock.zip." :
+            "Keep the remote nearby while it updates and restarts.");
+      if (status.textContent !== message) status.textContent = message;
+    };
+    const request = async operation => {
+      if (!current() || pending) return;
+      const id = ++requestId;
+      const updating = operation !== "status";
+      clearTimeout(this.firmwarePoll);
+      if (updating) {
+        pending = true;
+        error.textContent = "";
+        renderStatus();
+      }
+      try {
+        const args = { operation };
+        if (operation === "update") args.revision = this.revision;
+        if (updating) args.proxy_source = proxy.value || null;
+        const reply = await this.call("firmware", args);
+        if (requestId !== id || !current()) return;
+        if (operation === "preflight") {
+          check.textContent = reply.ready
+            ? `Ready to build · ${reply.reachable_pages} pages · ${reply.layout_bytes} bytes · ${reply.connected ? "Remote connected" : "Remote may be asleep"}`
+            : reply.issues.join(" ");
+        } else if (operation === "check_proxy") {
+          check.textContent = reply.proxy_check;
+        } else {
+          result = reply;
+        }
+        if (reply.proxies) proxies = reply.proxies;
+        if (!updating && statusError === error.textContent) error.textContent = "";
+      } catch (failure) {
+        if (requestId !== id || !current()) return;
+        const message = failure.message || "Could not reach the firmware service.";
+        if (operation === "set_proxy") this.firmwareProxy = result.proxy_source ?? "";
+        if (!updating) statusError = message;
+        error.textContent = message;
+      } finally {
+        if (requestId === id && current()) {
+          pending = false;
+          renderStatus();
+          this.firmwarePoll = setTimeout(() => request("status"), 2500);
+        }
+      }
+    };
+    renderStatus();
+    request("status");
+  }
+
+  renderCommands(root, { el, field, button, group, select, entity }) {
+    const section = group("Saved and unsaved bindings");
+    const catalog = group("Action catalog");
+    const page = select("command-page", [["", "All pages"], ...this.pageOptions()], "", () => load());
+    const result = el("ul", undefined, { "aria-label": "Command checks" });
+    const status = el("output", "", { role: "status" });
+    const domains = [...new Set(Object.values(this.schema.actions).map(action => action.domain))].sort();
+    const actions = el("ul");
+    const domain = select("catalog-domain", [["", "All device types"], ...domains.map(id => [id, id])], "", () => {
+      actions.replaceChildren(...catalogItems());
+    });
+    const catalogItems = () => Object.values(this.schema.actions)
+      .filter(action => !domain.value || action.domain === domain.value)
+      .map(action => el("li", action.label));
+    actions.replaceChildren(...catalogItems());
+    catalog.append(field("Device type", domain), actions);
+    section.append(field("Pages to check", page), button("Check commands", () => load()), status, result);
+    root.replaceChildren(section, catalog);
+
+    let request = 0;
+    const load = async () => {
+      const id = ++request;
+      status.textContent = "Checking configured commands…";
+      try {
+        const plans = await this.call("draft_bindings", { draft: this.draft,
+          ...(page.value ? { page_id: Number(page.value) } : {}) });
+        if (id !== request || !root.contains(section)) return;
+        status.textContent = `${plans.length} command${plans.length === 1 ? "" : "s"} checked. No services called.`;
+        const repair = new Map();
+        result.replaceChildren(...plans.map(plan => {
+          const row = el("li", `${plan.title} · ${plan.button_label} · ${plan.target} · ${plan.status === "preview" ? "Ready" : plan.message}`);
+          if (["unsupported", "unavailable"].includes(plan.status) && plan.target) {
+            const list = repair.get(plan.target) ?? [];
+            list.push(plan);
+            repair.set(plan.target, list);
+          }
+          return row;
+        }));
+        section.querySelector(".command-repairs")?.remove();
+        if (!repair.size) return;
+        const repairs = el("div", undefined, { class: "command-repairs" });
+        for (const [target, commands] of repair) {
+          const picker = entity(`replace-${target}`, target.split(".")[0], "", () => {});
+          repairs.append(field(`Replace ${target}`, picker),
+            button(`Repair ${commands.length} binding${commands.length === 1 ? "" : "s"}`, async () => {
+              if (!picker.value) return;
+              const candidate = structuredClone(this.draft);
+              for (const command of commands) {
+                const page = candidate.pages[command.page_id];
+                const control = command.button ? page.controls[command.button]
+                  : page.items.find(item => item.id === command.item);
+                if (control?.action.target === target) control.action.target = picker.value;
+                if (command.button && page.template_settings && !page.template_settings.overrides.includes(command.button))
+                  page.template_settings.overrides.push(command.button);
+              }
+              try {
+                const checked = await this.call("draft_bindings", { draft: candidate,
+                  ...(page.value ? { page_id: Number(page.value) } : {}) });
+                if (checked.some(replacement => replacement.target === picker.value && replacement.status !== "preview")) {
+                  status.textContent = "The replacement cannot run every selected command.";
+                  return;
+                }
+                if (!root.contains(section)) return;
+                this.draft = candidate;
+                this.changed();
+                load();
+              } catch (error) {
+                status.textContent = error.message;
+              }
+            }));
+        }
+        section.append(repairs);
+      } catch (error) {
+        if (id === request) status.textContent = error.message;
+      }
+    };
+    load();
+  }
+
   renderThemeLibrary(tools, options) {
     const { el, field, select, button, editText } = tools;
     const theme = this.themes[this.libraryTheme];
@@ -520,14 +849,18 @@ export class MenuBuilder {
           return !spec.device_class || attrs.device_class === spec.device_class || (!attrs.device_class
             && (Object.hasOwn(attrs, spec.fallback_attribute) || (attrs.supported_features & spec.fallback_feature)));
         })
-        .map(state => [state.entity_id, `${state.attributes.friendly_name || state.entity_id} · ${state.entity_id}`])
-        .sort((a, b) => a[1].localeCompare(b[1]));
+        .map(state => [state.entity_id, [state.attributes.friendly_name || state.entity_id,
+          this.deviceLocations[state.entity_id]?.room, state.entity_id].filter(Boolean).join(" · ")])
+        .sort((a, b) => Number(Boolean(spec.area && this.deviceLocations[b[0]]?.area === spec.area)) -
+          Number(Boolean(spec.area && this.deviceLocations[a[0]]?.area === spec.area)) || a[1].localeCompare(b[1]));
       if (target && !options.some(([id]) => id === target)) options.push([target, `${target} (Unavailable or unsupported)`]);
       return select(id, [["", spec.optional ? "None" : "Select an entity"], ...options], target, update);
     };
     const tools = { el, field, button, group, select, entity, buttons, editText };
     if (this.workspace === "preview") return this.renderTestControls(root, tools);
     if (this.workspace === "flow") return this.renderFlow(root, tools);
+    if (this.workspace === "firmware") return this.renderFirmware(root, tools);
+    if (this.workspace === "commands") return this.renderCommands(root, tools);
 
     const page = this.page;
     const isHome = this.selected === this.draft.entry;
@@ -548,6 +881,9 @@ export class MenuBuilder {
       this.showWorkspace("preview");
       this.host.$(".handset").focus();
     }), button("Templates", () => this.host.$("#builder-template").focus()),
+    button("Duplicate page", () => this.duplicatePage(),
+      this.pageOptions().length >= this.schema.max_pages || this.nextPageId() > 255),
+    button("Save & update", () => this.save(true), !this.dirty),
     button("Delete page", () => this.deletePage(), isHome));
     pageGroup.append(field("Edit page", picker), field(isHome ? "Home display title" : "Page name", title),
       this.iconPicker(tools, "page-icon", "Page icon", page.icon, value => setIcon(page, value)));
@@ -568,6 +904,60 @@ export class MenuBuilder {
           this.changed();
           this.draw("builder-title");
         })));
+    }
+    if (isHome) {
+      const toggle = el("input", undefined, { type: "checkbox" });
+      toggle.checked = Boolean(this.draft.favorites_enabled);
+      toggle.onchange = () => {
+        this.upgrade(5);
+        if (toggle.checked && (page.layout !== "tiles" || this.schema.dpad_keys.some(key => page.controls[key]?.action))) {
+          toggle.checked = false;
+          this.notice("Choose Tiles for Home and clear any assigned D-pad commands before enabling Favorites.", true);
+          return;
+        }
+        if (toggle.checked) page.dpad = "cursor";
+        this.draft.favorites_enabled = toggle.checked;
+        if (!toggle.checked && this.testStack.some(view => !this.draft.pages[view.id]))
+          this.testStack = [frame(this.draft.entry)];
+        this.changed();
+        this.draw();
+      };
+      pageGroup.append(field("Show Favorites on Home", toggle));
+      const list = this.draft.favorites ?? [];
+      if (list.length) {
+        const ordered = el("ol");
+        this.favoriteItems().forEach(item => {
+          const position = list.indexOf(item.favoriteRef);
+          const row = el("li", item.label + " ");
+          for (const [delta, label] of [[-1, "Move up"], [1, "Move down"]]) {
+            const destination = position + delta;
+            row.append(button(label, () => {
+              [list[position], list[destination]] = [list[destination], list[position]];
+              this.changed();
+              this.draw();
+            }, destination < 0 || destination >= list.length));
+          }
+          ordered.append(row);
+        });
+        pageGroup.append(ordered);
+      }
+    }
+    if (page.template_settings && page.presentation) {
+      const advanced = el("details", undefined, { class: "theme-library" });
+      advanced.open = this.templateDevicesOpen ?? false;
+      advanced.ontoggle = () => { this.templateDevicesOpen = advanced.open; };
+      advanced.append(el("summary", "Template devices"));
+      const templates = this.schema.templates[page.presentation];
+      const roles = templates.physical_roles ?? templates.roles;
+      for (const [key, role] of Object.entries(roles)) {
+        const { entities } = page.template_settings;
+        const picker = entity(`template-change-${key}`, role.domains, entities[key] ?? "", value => {
+          this.refreshTemplate(page, { ...entities, [key]: value });
+        }, { ...role, area: this.deviceLocations[entities[primaryRoles[page.presentation]]]?.area,
+          optional: !role.required });
+        advanced.append(field(role.label, picker));
+      }
+      if (advanced.childElementCount > 1) pageGroup.append(advanced);
     }
     pageGroup.append(actions);
 
@@ -592,18 +982,67 @@ export class MenuBuilder {
       }
     }
 
-    root.replaceChildren(pageGroup, this.renderItems(tools), this.renderKeys(tools),
+    root.replaceChildren(...(!this.revision && !this.dirty ? [this.renderStarter(tools)] : []),
+      pageGroup, this.renderItems(tools), this.renderKeys(tools),
       ...(entryGroup ? [entryGroup] : []), this.renderCreation(tools));
+  }
+
+  renderStarter({ el, field, button, entity }) {
+    const starter = el("details");
+    starter.append(el("summary", "Build a starter menu"), el("p", "Choose a device for each of three or four pages."));
+    const choices = this.starterEntities;
+    const templates = this.schema.templates;
+    const create = button("Create starter menu", async () => {
+      await this.withDraft("Creating starter menu…", async () => {
+        const entries = Object.entries(choices).filter(([, target]) => target);
+        const generated = await Promise.all(entries.map(([id, target]) =>
+          this.getTemplate(id, { [primaryRoles[id]]: target })));
+        this.upgrade(5);
+        const home = this.draft.pages[this.draft.entry];
+        home.layout = "tiles";
+        home.dpad = "cursor";
+        home.items = [];
+        home.controls = { back: { back: true } };
+        this.draft.pages = { [this.draft.entry]: home };
+        for (const [index, page] of generated.entries()) {
+          const [template, target] = entries[index];
+          const id = this.nextPageId();
+          this.draft.next_page_id = id + 1;
+          page.template_settings = this.templateSettings(template, { [primaryRoles[template]]: target }, page);
+          this.draft.pages[id] = page;
+          home.items.push({ id: index + 1, label: page.title === "Shades & Blinds" ? "Shades" : page.title, link: id });
+        }
+        home.next_item_id = home.items.length + 1;
+        this.changed("Starter menu created · Unsaved draft");
+        this.draw("builder-page");
+      });
+    });
+    const check = () => {
+      const count = Object.values(choices).filter(Boolean).length;
+      create.disabled = count < 3 || count > 4;
+    };
+    for (const [name, primary] of Object.entries(primaryRoles)) {
+      const template = templates[name];
+      const role = (template.physical_roles ?? template.roles)[primary];
+      starter.append(field(presentations[name], entity(`starter-${name}`, role.domains, choices[name] ?? "", value => {
+        choices[name] = value;
+        check();
+      }, { ...role, optional: true })));
+    }
+    starter.append(create);
+    check();
+    return starter;
   }
 
   renderCreation({ el, field, button, group, select, entity }) {
     const create = group("Create page");
     const templates = this.schema.templates;
-    const roles = templates[this.template].roles;
+    const roles = templates[this.template].physical_roles ?? templates[this.template].roles;
     create.append(field("How should the page start?", select("builder-template",
-      Object.entries(templates).map(([id, option]) => [id, option.label]), this.template, template => {
+      Object.entries(templates).map(([id, option]) => [id, presentations[id] ?? option.label]), this.template, template => {
         this.template = template;
         this.entities = {};
+        this.templatePreview = null;
         this.draw("builder-template");
       })));
     const add = button("Create page", () => this.addPage());
@@ -615,19 +1054,31 @@ export class MenuBuilder {
         || missing;
       if (merge) merge.disabled = missing;
     };
+    const optional = el("details");
+    optional.append(el("summary", "Optional devices and routines"));
+    optional.open = this.templateOptionsOpen ?? false;
+    optional.ontoggle = () => { this.templateOptionsOpen = optional.open; };
     for (const [key, role] of Object.entries(roles)) {
+      const row = role.required ? create : optional;
       const picker = entity(`builder-role-${key}`, role.domains, this.entities[key] || "",
-        value => { this.entities[key] = value; updateAdd(); }, { ...role, optional: !role.required });
-      create.append(field(role.label, picker));
+        value => { this.entities[key] = value; updateAdd(); this.suggestTemplate(); },
+        { ...role, area: this.deviceLocations[this.entities[primaryRoles[this.template]]]?.area,
+          optional: !role.required });
+      row.append(field(role.label, picker));
       if (picker.options.length === 1) {
-        create.append(el("p", "No Home Assistant entities support this role.", { class: "muted" }));
+        row.append(el("p", "No Home Assistant entities support this role.", { class: "muted" }));
       }
     }
-    if (this.template !== "blank") {
-      const note = ["tv", "music"].includes(this.template)
-        ? "If volume is left empty, the main device handles volume when supported."
-        : "The template adds commands supported by the selected entity.";
-      create.append(el("p", note, { class: "muted" }));
+    if (optional.childElementCount > 1) create.append(optional);
+    if (typeof this.templatePreview === "string") {
+      create.append(el("p", this.templatePreview, { class: "builder-error", role: "alert" }));
+    } else if (this.templatePreview) {
+      const summary = el("ul", undefined, { "aria-label": "Suggested commands" });
+      for (const [key, control] of Object.entries(this.templatePreview.controls)) {
+        if (control.action) summary.append(el("li", `${this.host.keys[key]?.getAttribute("aria-label")?.split(" · ")[0]
+          || key} · ${control.label} · ${this.states()[control.action.target]?.attributes.friendly_name || control.action.target}`));
+      }
+      if (summary.childElementCount) create.append(summary);
     }
     updateAdd();
     const actions = el("div", undefined, { class: "builder-row" });
@@ -648,7 +1099,7 @@ export class MenuBuilder {
     const groupEl = group("Screen items");
     groupEl.append(field("Screen layout", select("builder-layout", [["tiles", "Tiles"], ["list", "List"]],
       page.layout ?? "tiles", layout => {
-        this.upgrade();
+        this.upgrade(layout === "list" ? 5 : 4);
         page.layout = layout;
         this.changed();
       })));
@@ -662,7 +1113,7 @@ export class MenuBuilder {
       this.item = id;
       this.changed();
       this.draw("item-label");
-    }, items.length >= this.schema.max_items || page.next_item_id > 255);
+    }, items.length >= (page.layout === "list" ? this.schema.max_items : 4) || page.next_item_id > 255);
     add.id = "item-add";
     groupEl.append(add);
     if (!items.length) return groupEl;
@@ -677,9 +1128,10 @@ export class MenuBuilder {
     });
     const label = editText(item.label, value => {
       item.label = value;
+      this.overrideItem(page, item);
       picker.selectedOptions[0].textContent = value || "Untitled item";
       this.changed();
-    }, { id: "item-label", maxlength: "16" });
+    }, { id: "item-label", maxlength: page.layout === "list" ? "32" : "16" });
     const commands = el("div", undefined, { class: "builder-row" });
     const move = (delta) => {
       [items[index], items[index + delta]] = [items[index + delta], items[index]];
@@ -690,6 +1142,7 @@ export class MenuBuilder {
     commands.append(button("Move up", () => move(-1), index === 0),
       button("Move down", () => move(1), index === items.length - 1),
       button("Remove item", () => {
+        this.overrideItem(page, item);
         items.splice(index, 1);
         this.item = items[Math.min(index, items.length - 1)]?.id;
         this.changed();
@@ -699,9 +1152,16 @@ export class MenuBuilder {
       this.iconPicker(tools, "item-icon", "Item icon", item.icon, value => setIcon(item, value)), commands);
     this.renderBinding(groupEl, tools, item, `item-${item.id}`, "item", "Item", change => {
       change(item);
+      this.overrideItem(page, item);
       this.changed();
     });
     return groupEl;
+  }
+
+  overrideItem(page, item) {
+    const refs = page.template_settings?.overrides;
+    const ref = `item-${item.id}`;
+    if (refs && !refs.includes(ref)) refs.push(ref);
   }
 
   renderKeys(tools) {
@@ -727,6 +1187,8 @@ export class MenuBuilder {
           && (page.mode === "menu" || key === "back")) this.upgrade();
       const binding = page.controls[key] ??= {};
       change(binding);
+      if (page.template_settings && !page.template_settings.overrides.includes(key))
+        page.template_settings.overrides.push(key);
       if (!Object.keys(binding).length) delete page.controls[key];
       this.changed();
     };
@@ -743,23 +1205,34 @@ export class MenuBuilder {
     }, { maxlength: "16" })));
     if (this.schema.soft_keys.includes(key)) {
       controls.append(this.iconPicker(tools, "button-icon", "Caption icon", control.icon, value => {
-        const binding = page.controls[key] ??= { label: buttons[key] };
-        setIcon(binding, value);
+        update(binding => {
+          binding.label ||= buttons[key];
+          setIcon(binding, value);
+        });
       }));
     }
     this.renderBinding(controls, tools, control, key, "builder", "Button", change => update(binding => {
       change(binding);
       if (behaviorOf(binding) && !binding.label && this.schema.soft_keys.includes(key)) binding.label = buttons[key];
     }));
+    if (page.template_settings?.overrides.includes(key)) {
+      const reset = tools.button("Reset to suggestion", () =>
+        this.refreshTemplate(page, page.template_settings.entities, key));
+      controls.append(reset);
+    }
     return controls;
   }
 
-  renderBinding(root, { field, button, select, entity }, control, key, prefix, label, update) {
+  renderBinding(root, { el, field, button, select, entity }, control, key, prefix, label, update) {
     const behavior = behaviorOf(control);
     const id = `${prefix}-behavior`;
-    root.append(field(`${label} behavior`, select(id, [
-      ["", "None"], ["link", "Navigation"], ["back", "Back"], ["action", "Home Assistant action"],
-    ], behavior, next => {
+    const choices = [["", "None"]];
+    const local = ["soft_1", "soft_2", "soft_3", "soft_4", "back"].includes(key) || prefix === "item";
+    if (local || behavior === "link") choices.push(["link", "Navigation"]);
+    if (local || behavior === "back") choices.push(["back", "Back"]);
+    if (!["back", "home", "soft_4"].includes(key) || behavior === "action")
+      choices.push(["action", "Home Assistant action"]);
+    root.append(field(`${label} behavior`, select(id, choices, behavior, next => {
       update(binding => {
         delete binding.link;
         delete binding.back;
@@ -770,6 +1243,14 @@ export class MenuBuilder {
       });
       this.draw(id);
     })));
+    if (prefix === "item" || this.schema.soft_keys.includes(key)) {
+      const color = el("input", undefined, { type: "color", value: control.color || "#39434f" });
+      color.onchange = () => { this.upgrade(5); update(binding => { binding.color = color.value; }); };
+      const advanced = el("details");
+      advanced.append(el("summary", "Button color"), field("Override theme color", color),
+        button("Use theme color", () => { update(binding => { delete binding.color; }); this.draw(); }, !control.color));
+      root.append(advanced);
+    }
     if (behavior === "link") {
       root.append(button("Assign destination in Flow Design", () => {
         this.route = `${this.selected}-${key}`;
@@ -780,21 +1261,56 @@ export class MenuBuilder {
     }
     if (behavior === "action") {
       const { kind, target } = control.action;
+      const reference = `${this.selected}:${key}`;
+      const favorite = el("input", undefined, { type: "checkbox" });
+      favorite.checked = (this.draft.favorites ?? []).includes(reference);
+      favorite.disabled = !target || (prefix === "item" && this.page.dpad !== "cursor");
+      favorite.onchange = () => {
+        this.upgrade(5);
+        const favorites = this.draft.favorites ??= [];
+        const position = favorites.indexOf(reference);
+        if (favorite.checked && position < 0) {
+          if (favorites.length >= this.schema.max_favorites) {
+            favorite.checked = false;
+            this.notice("Favorites is full. Remove a shortcut before adding another.", true);
+            return;
+          }
+          favorites.push(reference);
+        } else if (position >= 0) favorites.splice(position, 1);
+        this.changed();
+      };
+      root.append(field("Add to Favorites", favorite));
       const actionId = `${prefix}-action`;
       root.append(field("Action", select(actionId, Object.entries(this.schema.actions).map(([id, item]) => [id, item.label]),
         kind, action => {
           update(binding => { binding.action = { kind: action, target: "" }; });
           this.draw(actionId);
         })));
-      const { domain, feature } = this.schema.actions[kind];
+      const { domain, feature, parameter } = this.schema.actions[kind];
       const targetId = `${prefix}-target`;
       root.append(field("Action entity", entity(targetId, domain, target, target => {
         update(binding => {
           if (kind === "input_select") binding.action = { kind, target };
           else binding.action.target = target;
         });
-        if (kind === "input_select") this.draw(targetId);
+        if (kind === "input_select" || parameter) this.draw(targetId);
       }, { feature })));
+      if (parameter && target) {
+        const [key, attr] = parameter;
+        if (attr) {
+          const options = this.states()[target]?.attributes[attr];
+          const values = Array.isArray(options) ? options.filter(value => typeof value === "string") : [];
+          if (control.action[key] && !values.includes(control.action[key])) values.push(control.action[key]);
+          root.append(field(key.replace("_", " "), select(`${prefix}-parameter`,
+            [["", "Choose an option"], ...values.map(value => [value, value])], control.action[key] ?? "",
+            value => update(binding => { binding.action[key] = value; }))));
+        } else {
+          const level = el("input", undefined, { type: "number", min: "0", max: "100", step: "1",
+            value: control.action[key] ?? "" });
+          level.onchange = () => update(binding => { binding.action[key] = level.valueAsNumber; });
+          root.append(field(`${key} (%)`, level));
+        }
+      }
       if (kind === "input_select" && target) {
         const reported = this.states()[target]?.attributes.options;
         const options = Array.isArray(reported) ? reported.filter(value => typeof value === "string") : [];
@@ -1237,22 +1753,25 @@ export class MenuBuilder {
   }
 
   renderItemGrid(body, el, page, items, focus) {
-    const layout = page.layout === "list" ? "builder-items-list"
-      : this.itemColumns(page) === 3 ? "template-items-three" : "";
-    const grid = el("div", undefined, { class: `tiles builder-items ${layout}` });
-    for (const item of items) grid.append(this.previewItem(el, item, focus));
+    const columns = this.itemColumns(page);
+    const grid = el("div", undefined, { class: `tiles builder-items ${columns === 1 ? "builder-items-list" : ""}` });
+    for (const [index, item] of items.entries()) {
+      const tile = this.previewItem(el, item, focus);
+      buttonColor(tile, item.color);
+      if (item.favoriteRow || (!page.favorites_row && items.length === 3 && index === 2))
+        tile.style.gridColumn = "1 / -1";
+      grid.append(tile);
+    }
     body.append(grid);
   }
 
   itemColumns(page) {
-    if (page.layout === "list") return 1;
-    if (page.presentation === "fan" && page.items.length === 3) return 3;
-    return 2;
+    return page.layout === "list" || !page.favorites_row && (page.items?.length ?? 0) < 3 ? 1 : 2;
   }
 
   renderPreview({ el, buttons, softKeys }) {
     const h = this.host;
-    if (this.workspace === "flow") return;
+    if (["flow", "firmware", "commands"].includes(this.workspace)) return;
     const page = this.previewPage, role = roleOf(page);
     const current = h.shadowRoot.activeElement;
     const statusText = this.testToken ? "Live Test armed" : "Draft simulation";
@@ -1264,7 +1783,9 @@ export class MenuBuilder {
     const theme = themes[page.theme] ?? themes[this.draft.default_theme] ?? themes[defaultTheme];
     if (theme) applyPalette(lcd, theme.colors);
     if (this.workspace === "preview") {
-      h.$("#preview-page-choice").value = String(this.previewId);
+      const selector = h.$("#preview-page-choice");
+      selector.value = String(this.previewId);
+      if (!selector.value) selector.value = String(this.draft.entry);
       const toggle = h.$("#builder-live");
       toggle.disabled = this.arming || this.offline;
       toggle.textContent = this.arming ? "Arming…" : this.testToken ? "Disarm Live Test" : "Arm Live Test";
@@ -1290,6 +1811,11 @@ export class MenuBuilder {
     const items = page.items ?? [];
     const focus = this.focusedItem();
     if (items.length) this.renderItemGrid(body, el, page, items, focus);
+    if (role === "device" && !items.length) {
+      const hints = Object.entries(keyHints).filter(([key]) => page.controls[key]?.action && page.controls[key]?.label);
+      if (hints.length) body.append(el("p", hints.map(([key, mark]) =>
+        `${mark} ${page.controls[key].label}`).join(" · "), { class: "readout" }));
+    }
     if (current?.dataset.item) body.querySelector('[aria-current="true"]')?.focus({ preventScroll: true });
     const cursorStatus = h.$("#cursor-status");
     const selected = focus ? `Selected ${focus.label || "Untitled item"}` : "";
@@ -1311,6 +1837,7 @@ export class MenuBuilder {
         label.classList.add("caption-disabled");
       }
       label.append(el("span", control.label));
+      buttonColor(label, control.color);
       return label;
     }));
     for (const [key, button] of Object.entries(h.keys)) {
@@ -1336,7 +1863,8 @@ export class MenuBuilder {
   keyBinding(key) {
     const page = this.previewPage;
     if (this.schema.dpad_keys.includes(key) && roleOf(page) !== "device") return {};
-    return page.controls[key] ?? (key === "back" && page.mode ? { back: true } : {});
+    if (key === "home") return this.previewId === this.draft.entry ? {} : { link: this.draft.entry };
+    return page.controls[key] ?? (key === "back" ? { back: true } : {});
   }
 
   focusedItem() {
@@ -1351,7 +1879,12 @@ export class MenuBuilder {
     const page = this.previewPage, items = page.items ?? [], current = items.indexOf(this.focusedItem());
     const columns = this.itemColumns(page);
     const step = { up: -columns, down: columns, left: -1, right: 1 }[key];
-    const index = current + step;
+    let index = current + step;
+    const last = items.length - 1;
+    if (page.favorites_row && columns === 2 && key === "down" && index >= last && current < last) index = last;
+    if (page.favorites_row && columns === 2 && key === "up" && current === last) index = last - 1;
+    if (!page.favorites_row && columns === 2 && last === 2 && key === "down" && current === 1) index = 2;
+    if (page.favorites_row && (key === "left" || key === "right") && (current === last || index === last)) return;
     if (!items[index]) return;
     if ((key === "left" || key === "right") && Math.floor(index / columns) !== Math.floor(current / columns)) return;
     this.view.focus = items[index].id;
@@ -1395,13 +1928,15 @@ export class MenuBuilder {
       else this.moveFocus(key);
       return;
     }
-    this.activate(this.keyBinding(key), { button_id: key });
+    if (key === "home") this.navigate(this.draft.entry, true);
+    else this.activate(this.keyBinding(key), { button_id: key });
   }
 
   activate(control, gesture) {
     if (behaviorOf(control) === "link") {
       const source = this.previewId;
-      if (!this.draft.pages[control.link]) {
+      if (!this.draft.pages[control.link] &&
+          (!this.draft.favorites_enabled || control.link !== this.favoritePageId())) {
         this.result = control.link === null ? "Assign this navigation control in Flow Design."
           : `This navigation control points to missing page #${control.link}.`;
         this.host.renderPreview();

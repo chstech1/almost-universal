@@ -1,0 +1,12 @@
+name: Almost Universal Firmware Compiler
+version: "0.1.2"
+slug: almost_universal_compiler
+description: Build and verify saved send-only remote menus for Home Assistant.
+arch:
+  - amd64
+startup: application
+boot: auto
+init: false
+map:
+  - type: share
+    read_only: false

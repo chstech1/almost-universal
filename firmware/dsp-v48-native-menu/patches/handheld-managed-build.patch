@@ -1,0 +1,424 @@
+--- a/firmware/dsp-v48-native-menu/build.py
++++ b/firmware/dsp-v48-native-menu/build.py
+@@ -1,4 +1,4 @@
+-"""Build and verify the revision 10 Office Lights DSP against deployed revision 5."""
++"""Build and verify a saved send-only handheld menu for the stock v4.8 ARM."""
+ 
+ import argparse
+ import json
+@@ -13,7 +13,7 @@
+ 
+ from authored import compile_package
+ from encode_full_splash import prepare
+-from visual import R5_SHA, linked_renders, make_layout
++from visual import make_layout
+ 
+ 
+ HERE = Path(__file__).resolve().parent
+@@ -37,17 +37,6 @@
+ OFFICE_ZIP_SHA = "b887ffddbef82a7ff78b23ee867b2424d2ce530754de32ffa82d76d3d9d3263c"
+ OFFICE_DSP_SHA = "a114b96b245cd891562b7a6fb0956d62cedeb2231722ad3a7bfc270636517293"
+ 
+-HEADER_ZIP_SHA = "0ab181911b1982c0b8791ef1518977f652a67fade37f2f41bbd2923d38a4fbe2"
+-HEADER_DSP_SHA = "8844d43533a77ed06f219ce1c927d9492fda9b3181917300197e248e6e99fcd6"
+-AUTHORED_ZIP_SHA = "7d8b7f88814316b3019f03eedcaa04c01f463fc244552c285ac49f037c31ca4d"
+-AUTHORED_DSP_SHA = "5d87a76d2489c295231cf1c2a34b294774a6ece8b7b51942dfe3bb287053141f"
+-VISUAL_ZIP_SHA = "c6f86699aa6e4fab6f720324ac876e6faf25126c02195d3a1dc1c1031e0d674c"
+-VISUAL_DSP_SHA = "e383cdfdba5ff86039feb3e7937ccd9cb770ad93579481c1d304cbc86b37de0d"
+-R5_DSP_SHA = "6ebfbe4a5d8bd79dd692b743561f8e5e58348d2e71d85202aabf897b67fec6cf"
+-R5_ZIP_SHA = "dc2a1d81812bc2f37a51c0cbdacc0db9bd246adb1cb6393021ec0de73190be4f"
+-R10_PACKAGE_SHA = "36469c94c7fc8e0ea85fa8719861e05379e0905cee9a9ecca4ae9bc3602b3194"
+-R10_FENCE = "9dea2f14225f"
+-R11_PIN_SHA = "37133ab7f8a862f0344dc11ad38c0592979686c17a471c38f818d9be330d1a7d"
+ STOCK_RES_SHA = "36fd425591f59833f2dd252b43f6dc1d71629c6bb34614733ed5ae8b827b6852"
+ 
+ SLOTS = {
+@@ -205,7 +194,7 @@
+     candidate[offset:offset + 3] = instruction.to_bytes(3, "little")
+ 
+ 
+-def build(prefix, work, stock, reference, working, office, header, authored, visual, r5):
++def build(prefix, work, stock, reference, working, office):
+     verify_retirements(stock, reference)
+     compile_c(prefix, work, "handheld")
+     symbols = link(prefix, work)
+@@ -258,12 +247,12 @@
+     office_changes = [range(start, end) for start, end in regions.values()]
+     office_changes.extend(range(offset, offset + 3) for offset in (SET_TEXT_CALL, REPORT_CALL, FRESH_CALL, BATTERY_CALL))
+     office_changes.extend(range(slot, slot + 4) for slot, _, _, _, _ in RETIRED_PAGES.values())
+-    for name, baseline in (("Working stock operations", working), ("Office", office), ("Activities header", header), ("authored revision 4", authored), ("deployed visual revision 4", visual), ("deployed revision 5", r5)):
++    for name, baseline in (("Working stock operations", working), ("Office", office)):
+         require(len(baseline) == len(candidate) and
+                 all(old == new or any(i in region for region in office_changes)
+                     for i, (old, new) in enumerate(zip(baseline, candidate))),
+                 f"Unexpected difference outside the approved {name} diff")
+-    print("Deployed revision 5 diff verified. No widened flash span or newly retired stock region.")
++    print("Fixed-profile comparison passed within the approved DSP edit ranges.")
+     return candidate, symbols
+ 
+ 
+@@ -358,147 +347,59 @@
+     return dsp
+ 
+ 
+-def office_contract(raw, fence, work, *, all_actions=False):
+-    if fence is None:
+-        (work / "office_actions.inc").write_text("#define OFFICE_ACTIONS 0\n#define ALL_ACTIONS 0\n")
+-        return None
+-    require(re.fullmatch(r"[0-9a-f]{12}", fence) and fence != "000000000000",
+-            "Expected a nonzero six-byte lowercase deployment tag")
+-    package = json.loads(raw)
+-    pages = package["pages"]
+-    page_id, entry = 7, package["entry"]
+-    ordered = [entry, *sorted({int(page) for page in pages} - {entry})]
+-    require(str(page_id) in pages and entry != page_id, "Office placement 7 unavailable")
+-    office = pages[str(page_id)]
+-    tiles = office.get("items", [])
+-    ids = [tile.get("id") for tile in tiles]
+-    require(office.get("title") == "Office Lights" and office.get("dpad") == "cursor"
+-            and "presentation" not in office and len(ids) == 3 and set(ids) == {1, 2, 3}
+-            and all(tile.get("action") is True and "link" not in tile and "back" not in tile for tile in tiles),
+-            "Office Lights needs exactly the three saved action item IDs")
+-    require(sum(tile.get("link") == page_id for tile in pages[str(entry)].get("items", [])) == 1,
+-            "Expected one Office Lights route from Home")
+-    content = (f"#define OFFICE_ACTIONS 1\n#define ALL_ACTIONS {int(all_actions)}\n"
+-               f"#define OFFICE_PAGE {page_id}\n#define OFFICE_VIEW {ordered.index(page_id)}\n")
+-    content += "#define OFFICE_ITEMS " + ", ".join(map(str, ids)) + "\n"
+-    content += "#define OFFICE_FENCE " + ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(fence)) + "\n"
+-    (work / "office_actions.inc").write_text(content)
+-    return page_id
+-
+-
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("color_baseline", type=Path)
+     parser.add_argument("stock_v48", type=Path)
+     parser.add_argument("working_stock_ops", type=Path)
+     parser.add_argument("office_baseline", type=Path)
+-    parser.add_argument("header_baseline", type=Path)
+     parser.add_argument("approved_png", type=Path)
+-    parser.add_argument("--tool-prefix", default="xtensa-esp32-elf")
+-    parser.add_argument("--output", type=Path, help="optional new .OFFLINE.zip after successful QEMU")
++    parser.add_argument("--tool-prefix", required=True)
++    parser.add_argument("--output", type=Path, required=True)
+     parser.add_argument("--device-package", type=Path, required=True)
+-    parser.add_argument("--package-sha256", required=True)
+-    parser.add_argument("--coverage", type=Path)
+-    parser.add_argument("--deployed-r4", type=Path, required=True)
+-    parser.add_argument("--deployed-visual", type=Path, required=True)
+-    parser.add_argument("--deployed-r5", type=Path, required=True)
+-    fences = parser.add_mutually_exclusive_group()
+-    fences.add_argument("--office-fence", help="deployment tag for the existing Office-only build")
+-    fences.add_argument("--action-fence", help="all-actions tag for a development build without an output ZIP")
+-    fences.add_argument("--action-pin", type=Path, help="reviewed target-free revision 11 all-actions pin")
+-    parser.add_argument("--event-fixture", type=Path)
++    parser.add_argument("--action-pin", type=Path, required=True)
+     parser.add_argument("--icon-catalog", type=Path, required=True)
+-    parser.add_argument("--render-dir", type=Path)
+     args = parser.parse_args()
+-    action_pin = None
+-    all_actions = args.action_pin is not None or args.action_fence is not None
+-    fence = args.action_fence if all_actions else args.office_fence
+-    if args.action_pin is not None:
+-        pinned_bytes = args.action_pin.read_bytes()
+-        require(sha256(pinned_bytes).hexdigest() == R11_PIN_SHA, "Expected the reviewed saved revision 11 action pin")
+-        action_pin = json.loads(pinned_bytes)
+-        require(action_pin["revision"] == 11 and args.package_sha256 == action_pin["layout_sha256"],
+-                "The all-actions pin and device package digest must describe the same saved layout")
+-        fence = action_pin["deployment_tag"]
+-    if all_actions:
+-        require(fence != R10_FENCE, "The deployed Office-only tag cannot enable the all-actions build")
+-    if args.output:
+-        if all_actions:
+-            require(action_pin is not None, "All-actions ZIP output requires the fresh reviewed deployment pin")
+-        else:
+-            require((args.package_sha256, args.office_fence) == (R10_PACKAGE_SHA, R10_FENCE),
+-                    "The exact saved revision 10 layout and Office Lights tag are required for an output ZIP")
+-        require(args.output.name.endswith(".OFFLINE.zip"), "Use a new .OFFLINE.zip output path")
+-    prefix = str(Path(args.tool_prefix).expanduser().resolve()) if "/" in args.tool_prefix else args.tool_prefix
++
++    pin = json.loads(args.action_pin.read_bytes())
++    fence = pin["tag"]
++    require(re.fullmatch(r"[0-9a-f]{12}", fence) and fence != "000000000000",
++            "Expected a nonzero six-byte deployment tag")
++    raw = args.device_package.read_bytes()
++    require(sha256(raw).hexdigest() == pin["layout_sha256"], "The layout digest changed before compilation")
++    slots = {tuple(slot) for slot in pin["slots"]}
++    require(len(slots) == len(pin["slots"]), "Each compiled command needs a unique slot")
+     stock = load(args.stock_v48, STOCK_ARCHIVE_SHA, STOCK_DSP_SHA)
+     reference = load(args.color_baseline, COLOR_ZIP_SHA, COLOR_DSP_SHA, only_dsp=True)
+     working = load(args.working_stock_ops, WORKING_ZIP_SHA, WORKING_DSP_SHA, only_dsp=True)
+     office = load(args.office_baseline, OFFICE_ZIP_SHA, OFFICE_DSP_SHA, only_dsp=True)
+-    header = load(args.header_baseline, HEADER_ZIP_SHA, HEADER_DSP_SHA, only_dsp=True)
+-    authored = load(args.deployed_r4, AUTHORED_ZIP_SHA, AUTHORED_DSP_SHA, only_dsp=True)
+-    visual = load(args.deployed_visual, VISUAL_ZIP_SHA, VISUAL_DSP_SHA, only_dsp=True)
+     with ZipFile(args.stock_v48) as archive:
+         resources = archive.read("RES.bin")
+     require(sha256(resources).hexdigest() == STOCK_RES_SHA, "Unexpected stock resource digest")
+-    r5 = load(args.deployed_r5, R5_ZIP_SHA, R5_DSP_SHA, only_dsp=True)
+-    raw = args.device_package.read_bytes()
+-    with TemporaryDirectory(prefix="authored-menu-proof-") as directory:
++    with TemporaryDirectory(prefix="authored-menu-build-") as directory:
+         work = Path(directory)
+-        require(sha256(raw).hexdigest() == args.package_sha256, "The device package does not match its pinned digest")
+-        office_page = office_contract(raw, fence, work, all_actions=all_actions)
+-        coverage = compile_package(raw, args.package_sha256, stock, work, office_page, all_actions=all_actions)
+-        if all_actions:
+-            coverage["action_fence"] = fence
+-            expected_slots = {(action["kind"], action["page"], action["slot"])
+-                              for action in coverage["enabled_actions"]}
+-            if action_pin is not None:
+-                pinned_slots = {(slot["report_kind"], slot["page_id"], slot["slot_id"])
+-                                for slot in action_pin["slots"]}
+-                require(len(raw) == action_pin["layout_bytes"] and coverage["version"] == action_pin["layout_version"] and
+-                        len(pinned_slots) == action_pin["action_count"] == 23 and pinned_slots == expected_slots,
+-                        "The compiled slots must match the complete reviewed revision 11 pin")
+-                coverage["saved_revision"] = action_pin["revision"]
+-        elif office_page is not None:
+-            coverage["disabled_actions"] = [i for i in coverage["disabled_actions"] if not i.startswith("page 7 tile ")]
+-            coverage["office_actions"] = {"page": office_page, "items": [1, 2, 3], "fence": args.office_fence}
+-        render = make_layout(raw, args.icon_catalog.read_bytes(), stock, resources, work, office_page,
+-                             all_actions=all_actions)
+-        coverage["visuals"] = render[-1]
+-        coverage["visuals"]["physical_only_icons"] = coverage.pop("icons")["physical_only"]
+-        prepare(args.approved_png, work, all_actions=all_actions)
+-        candidate, symbols = build(prefix, work, stock, reference, working, office, header, authored, visual, r5)
+-        run([f"{prefix}-size", "-A", "handheld.o"], cwd=work, check=True)
+-        print((work / "handheld.su").read_text(), flush=True)
+-        frames = smoke(prefix, work, candidate, symbols, all_actions=all_actions)
+-        if all_actions:
+-            observed_slots = set()
+-            for frame in frames:
+-                payload = bytes.fromhex(frame["ipc_prefix"])
+-                require(payload[-6:] == bytes.fromhex(fence), "Wrong tag in all-actions fixture")
+-                observed_slots.add(tuple(payload[6:9]))
+-            require(observed_slots == expected_slots and len(frames) == len(expected_slots) + 1,
+-                    "All-actions fixture did not exercise the exact saved slots")
+-        else:
+-            require(len(frames) == (4 if office_page is not None else 0), "Unexpected Office fixture event count")
+-    if args.event_fixture:
+-        with args.event_fixture.open("x") as fixture:
+-            json.dump(frames, fixture, indent=2)
+-            fixture.write("\n")
+-    if args.render_dir:
+-        linked_renders(candidate, symbols, render, stock, args.render_dir)
+-    if args.coverage:
+-        with args.coverage.open("x") as report:
+-            json.dump(coverage, report, indent=2)
+-            report.write("\n")
+-    print(f"DSP.bin {len(candidate)} bytes, SHA-256 {sha256(candidate).hexdigest()}, "
++        # Keep the legacy probe's macros defined, but exercise the generic routes.
++        (work / "office_actions.inc").write_text(
++            "#define OFFICE_ACTIONS 1\n#define ALL_ACTIONS 1\n#define MANAGED_BUILD 1\n"
++            "#define OFFICE_PAGE 0\n#define OFFICE_VIEW 0\n#define OFFICE_ITEMS 0, 0, 0\n"
++            "#define OFFICE_FENCE " + ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(fence)) + "\n"
++        )
++        coverage = compile_package(raw, pin["layout_sha256"], stock, work, all_actions=True)
++        emitted = {(action["kind"], action["page"], action["slot"]) for action in coverage["enabled_actions"]}
++        require(emitted == slots, "The compiler could not represent all saved command bindings")
++        make_layout(raw, args.icon_catalog.read_bytes(), stock, resources, work, all_actions=True)
++        prepare(args.approved_png, work, all_actions=True)
++        candidate, symbols = build(args.tool_prefix, work, stock, reference, working, office)
++        frames = [bytes.fromhex(frame["ipc_prefix"])
++                  for frame in smoke(args.tool_prefix, work, candidate, symbols, all_actions=True)]
++        require(len(frames) == len(slots) and {tuple(frame[6:9]) for frame in frames} == slots
++                and all(frame[-6:] == bytes.fromhex(fence) for frame in frames),
++                "The simulator could not verify every saved command and its deployment tag")
++
++    with ZipFile(args.output, "x") as archive:
++        archive.writestr(ZipInfo("DSP.bin"), candidate, compress_type=ZIP_DEFLATED)
++    print(f"Built DSP.bin: {len(candidate)} bytes, SHA-256 {sha256(candidate).hexdigest()}, "
+           f"FreqChip CRC {crc32(candidate, 0xffffffff):08x}")
+-    if args.output:
+-        with ZipFile(args.output, "x") as archive:
+-            archive.writestr(ZipInfo("DSP.bin"), candidate, compress_type=ZIP_DEFLATED)
+-        with ZipFile(args.output) as archive:
+-            require(archive.namelist() == ["DSP.bin"] and archive.read("DSP.bin") == candidate,
+-                    "Unexpected offline ZIP contents")
+-        print(f"ZIP SHA-256 {sha256(args.output.read_bytes()).hexdigest()}")
+ 
+ 
+ if __name__ == "__main__":
+--- a/firmware/dsp-v48-native-menu/smoke.c
++++ b/firmware/dsp-v48-native-menu/smoke.c
+@@ -882,7 +882,7 @@
+     return 0;
+ }
+ 
+-#if OFFICE_ACTIONS
++#if OFFICE_ACTIONS && !MANAGED_BUILD
+ static bool office_packet(unsigned id, uint32_t stamp)
+ {
+     const uint8_t wanted[] = {
+--- a/firmware/dsp-v48-native-menu/authored.py
++++ b/firmware/dsp-v48-native-menu/authored.py
+@@ -8,9 +8,6 @@
+ GLYPHS = {"power": "\uf011", "minus": "\uf068", "plus": "\uf067", "pause": "\uf04c",
+           "play": "\uf04b", "volume-2": "\uf028", "volume-x": "\uf026"}
+ PRESENTATIONS = {"climate", "tv", "fan", "music"}
+-FIELDS = {"light_power", "fan_power", "fan_speed", "cover_position", "cover_state",
+-          "tv_power", "tv_volume", "tv_mute", "tv_input", "tv_app", "now_playing",
+-          "room_temperature", "heat_target", "cool_target", "playback_state"}
+ HARD_KEYS = {"up", "down", "left", "right", "ok", "back", "home", "channel_up",
+              "channel_down", "mute", "volume_down", "volume_up"}
+ SOFT_KEYS = ("soft_1", "soft_2", "soft_3", "soft_4")
+@@ -182,17 +179,10 @@
+                       f"{context} local binding on an unsupported hard key")
+                 behavior(item, page, None, context)
+ 
++        # Older drafts can carry readout definitions in the signed projection.
++        # They do not consume widgets, layout space, or glyphs in the send-only build.
+         fields = obj["fields"]
+         check(isinstance(fields, dict) and fields.keys() <= {"1", "2", "3", "4"}, f"{where} field IDs")
+-        lines = []
+-        for key, item in fields.items():
+-            context = f"{where} readout {key}"
+-            members(item, {"kind", "label"}, {"icon"} if version >= 3 else set(), context)
+-            check(isinstance(item["kind"], str) and item["kind"] in FIELDS, f"{context} kind")
+-            text = icon(item, context) + label(item["label"], 16, context)
+-            separator = ": " if width(text + ": Unavailable") <= 212 else "\n"
+-            lines.append(fits(text + separator + "Unavailable", 212, context))
+-        check(sum(text.count("\n") + 1 for text in lines) <= 4, f"{where} readout height")
+ 
+         items = obj.get("items", [])
+         check(isinstance(items, list) and len(items) <= 4, f"{where} supports at most four tiles")
+@@ -217,9 +207,9 @@
+                   f"{context} behavior with an inactive cursor")
+             destinations.append(behavior(item, page, i, context))
+         actions = any(entry.startswith(where + " ") for entry in report["disabled_actions"])
+-        parsed[page] = (title, tile_labels, captions, lines, dpad, destinations, soft, hard_back, actions)
++        parsed[page] = (title, tile_labels, captions, dpad, destinations, soft, hard_back, actions)
+         report["pages"][page] = {"title": obj["title"], "dpad": dpad, "layout": obj.get("layout", "tiles"),
+-                                 "presentation": presentation, "fields": len(lines),
++                                 "presentation": presentation,
+                                  "routes": [edge[0] for edge in routes[page]]}
+     parents = {entry: (0, 0)}
+     pending = [entry]
+@@ -227,7 +217,7 @@
+         source = pending.pop()
+         for target, focus, context in routes[source]:
+             check(target not in parents, f"{context} needs shared-page or cyclic history")
+-            check(focus is not None or parsed[source][4] != "cursor" or len(parsed[source][1]) == 1,
++            check(focus is not None or parsed[source][3] != "cursor" or len(parsed[source][1]) == 1,
+                   f"{context} requires remembering variable parent focus")
+             parents[target] = (indexes[source], focus or 0)
+             pending.append(target)
+@@ -237,7 +227,7 @@
+     if all_actions:
+         report["enabled_actions"] = []
+     for page in ids:
+-        title, tiles, captions, lines, dpad, links, soft, hard_back, actions = parsed[page]
++        title, tiles, captions, dpad, links, soft, hard_back, actions = parsed[page]
+         parent, focus = parents[page]
+         placement_data = ()
+         if all_actions:
+@@ -322,7 +312,7 @@
+         return end
+ 
+     def visit(page):
+-        _, tiles, _, _, dpad, links, soft, _, _ = parsed[page]
++        _, tiles, _, dpad, links, soft, _, _ = parsed[page]
+         focus = 0
+         expect(page, focus)
+         for mask in (1 << 11, 1 << 17, 1 << 12, 1 << 16, 1 << 15, 1 << 18):
+@@ -347,7 +337,7 @@
+             if target == office_page:
+                 tests.append("    CHECK(check_office_items() == 0);")
+             visit(target)
+-            child_soft, child_back = parsed[target][6:8]
++            child_soft, child_back = parsed[target][5:7]
+             exits = [key for key, destination in zip(masks.values(), (*child_soft, child_back))
+                      if destination == BACK]
+             check(exits, f"page {target} has no local Back key in this bench")
+--- a/firmware/dsp-v48-native-menu/visual.py
++++ b/firmware/dsp-v48-native-menu/visual.py
+@@ -182,10 +182,6 @@
+         advances[glyph] = advance
+         return glyph
+ 
+-    def reading(field, size=14, extra=0):
+-        icon = mark(field.get("icon"), size, extra)
+-        return (icon + " " if icon else "") + field["label"]
+-
+     def width(text):
+         return sum((compact[c][0] + 8) // 16 if c in compact else advances[c] for c in text)
+ 
+@@ -256,57 +252,14 @@
+             add(title, title_x, 22, 188-title_x, 16, SMALL_TITLE)
+         if icon:
+             add(icon, 14, 20, 16, 16, MARK)
+-        fields = {entry["kind"]: entry for entry in page["fields"].values()}
+-        if presentation == "climate":
+-            add(reading(fields["room_temperature"]), 14, 78, 212, 16, MUTED)
+-            check(tuple(fields) == ("room_temperature", "heat_target", "cool_target")
+-                  and [(item.get("action"), item.get("icon"), item.get("label"))
+-                       for item in page["items"]] == [(True, "minus", "Lower heat"), (True, "plus", "Raise heat"),
+-                                                       (True, "minus", "Lower cool"), (True, "plus", "Raise cool")],
+-                  "Climate pairing outside the verified saved shape")
+-            add("Unavailable", 14, 92, 212, 42, VALUE_RULE)
+-            # Climate uses the same stepper geometry in both release modes.
+-            for i, role in enumerate(("heat_target", "cool_target")):
+-                y = 142 if i == 0 else 196
+-                add(reading(fields[role], 12) + "\nUnavailable", 14, y + 5, 100, 36, MUTED)
+-                for j in range(2):
+-                    tile = page["items"][2 * i + j]
+-                    add(mark(tile["icon"], 16), 114 if j == 0 else 172, y, 54, 44, TILE if all_actions else STEP, 2 * i + j)
+-        elif presentation == "tv":
+-            add(reading(fields["tv_input"]), 14, 78, 212, 16, MUTED)
+-            add(mark(page.get("icon", "tv"), 24), 106, 94, 28, 30, SPOTLIGHT)
+-            add("Unavailable", 14, 123, 212, 23, CENTER_RULE)
+-            display = reading(fields["tv_power"], extra=2)
+-            sound = reading(fields["tv_volume"], extra=2) + " / " + reading(fields["tv_mute"], extra=2)
+-            add(display + "\n\n" + sound, 14, 157, 168, 48, MUTED)
+-            add("--\n\n--", 184, 157, 42, 48, END)
+-        else:
+-            items = page.get("items", ())
+-            music = presentation == "music"
+-            if music:
+-                check(set(fields) == {"now_playing", "playback_state", "tv_volume", "tv_mute"},
+-                      "Music field layout outside the verified saved shape")
+-                add(reading(fields["now_playing"]) + "\nUnavailable\n" +
+-                    reading(fields["playback_state"]) + " --\n" +
+-                    reading(fields["tv_volume"]) + " / " + reading(fields["tv_mute"]) + " --",
+-                    14, 74, 212, 64, MUTED)
+-            elif any(item.get("action") for item in items) and key != office_page and not all_actions:
+-                add(" Actions unavailable", 11, 50, 177, 16, MUTED)
+-            for i, item in enumerate(items):
+-                if item.get("icon"):
+-                    text = tile_text(item, key, i)
+-                    height = 56
+-                else:
+-                    text = wrap(reading(item), 97)
+-                    height = 49
+-                active = all_actions or key == office_page
+-                y = (207 if i & 2 else 145) if music else (145 if i & 2 else 78)
+-                add(text, 123 if i & 1 else 14, y, 103, height,
+-                    PASSIVE if item.get("action") and not active else TILE, i)
+-            if not music:
+-                y = 211 if items else 78
+-                for i, field in enumerate(fields.values()):
+-                    add(reading(field) + ": Unavailable", 14, y+16*i, 212, 16, MUTED)
++        for i, item in enumerate(page.get("items", ())):
++            if item.get("icon"):
++                text = tile_text(item, key, i)
++                height = 56
++            else:
++                text = wrap(item["label"], 97)
++                height = 49
++            add(text, 123 if i & 1 else 14, 145 if i & 2 else 78, 103, height, TILE, i)
+         for i in range(4):
+             control = page["controls"].get(f"soft_{i+1}")
+             if control:
+--- a/firmware/dsp-v48-native-menu/smoke.c
++++ b/firmware/dsp-v48-native-menu/smoke.c
+@@ -830,6 +830,10 @@
+             continue;
+         }
+         const struct widget *item = &page->widgets[i++];
++#if MANAGED_BUILD
++        CHECK(item->style == TITLE || item->style == SMALL_TITLE || item->style == MARK
++              || item->style == TILE || item->style == CAPTION);
++#endif
+         CHECK(equal(label->text, item->text) && geometry(label, item->x, item->y, item->w, item->h));
+         CHECK(item->x + item->w <= 240 && item->y + item->h <= 320);
+         CHECK(label->pad_top == (item->top_pad & ~TILE_COLUMNS));

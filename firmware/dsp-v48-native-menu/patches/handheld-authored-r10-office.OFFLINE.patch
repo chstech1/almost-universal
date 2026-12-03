@@ -1,0 +1,1164 @@
+--- a/firmware/dsp-v48-native-menu/build.py
++++ b/firmware/dsp-v48-native-menu/build.py
+@@ -1,4 +1,4 @@
+-"""Build the revision 4 visual bench DSP against the deployed authored image."""
++"""Build and verify the revision 10 Office Lights DSP against deployed revision 5."""
+ 
+ import argparse
+ import json
+@@ -43,6 +43,10 @@
+ AUTHORED_DSP_SHA = "5d87a76d2489c295231cf1c2a34b294774a6ece8b7b51942dfe3bb287053141f"
+ VISUAL_ZIP_SHA = "c6f86699aa6e4fab6f720324ac876e6faf25126c02195d3a1dc1c1031e0d674c"
+ VISUAL_DSP_SHA = "e383cdfdba5ff86039feb3e7937ccd9cb770ad93579481c1d304cbc86b37de0d"
++R5_DSP_SHA = "6ebfbe4a5d8bd79dd692b743561f8e5e58348d2e71d85202aabf897b67fec6cf"
++R5_ZIP_SHA = "dc2a1d81812bc2f37a51c0cbdacc0db9bd246adb1cb6393021ec0de73190be4f"
++R10_PACKAGE_SHA = "36469c94c7fc8e0ea85fa8719861e05379e0905cee9a9ecca4ae9bc3602b3194"
++R10_FENCE = "9dea2f14225f"
+ STOCK_RES_SHA = "36fd425591f59833f2dd252b43f6dc1d71629c6bb34614733ed5ae8b827b6852"
+ 
+ SLOTS = {
+@@ -200,7 +204,7 @@
+     candidate[offset:offset + 3] = instruction.to_bytes(3, "little")
+ 
+ 
+-def build(prefix, work, stock, reference, working, office, header, authored, visual):
++def build(prefix, work, stock, reference, working, office, header, authored, visual, r5):
+     verify_retirements(stock, reference)
+     compile_c(prefix, work, "handheld")
+     symbols = link(prefix, work)
+@@ -253,12 +257,12 @@
+     office_changes = [range(start, end) for start, end in regions.values()]
+     office_changes.extend(range(offset, offset + 3) for offset in (SET_TEXT_CALL, REPORT_CALL, FRESH_CALL, BATTERY_CALL))
+     office_changes.extend(range(slot, slot + 4) for slot, _, _, _, _ in RETIRED_PAGES.values())
+-    for name, baseline in (("Working stock operations", working), ("Office", office), ("Activities header", header), ("authored revision 4", authored), ("deployed visual revision 4", visual)):
++    for name, baseline in (("Working stock operations", working), ("Office", office), ("Activities header", header), ("authored revision 4", authored), ("deployed visual revision 4", visual), ("deployed revision 5", r5)):
+         require(len(baseline) == len(candidate) and
+                 all(old == new or any(i in region for region in office_changes)
+                     for i, (old, new) in enumerate(zip(baseline, candidate))),
+                 f"Unexpected difference outside the approved {name} diff")
+-    print("Deployed revision 4 diff verified. No widened flash span or newly retired stock region.")
++    print("Deployed revision 5 diff verified. No widened flash span or newly retired stock region.")
+     return candidate, symbols
+ 
+ 
+@@ -328,9 +332,18 @@
+         require(test_symbols[name] - SIM == symbols[name] - BASE, f"Fixture changed address of {name}")
+     status = run(["qemu-system-xtensa", "-M", "sim", "-cpu", "de212", "-m", "16M", "-display", "none",
+                   "-monitor", "none", "-serial", "none", "-semihosting",
+-                  "-device", "loader,file=menu.elf,cpu-num=0"], cwd=work, timeout=10)
++                  "-device", "loader,file=menu.elf,cpu-num=0"], cwd=work, timeout=10, stdout=-1)
+     require(not status.returncode, f"Xtensa fixture stopped with assertion code {status.returncode}")
+     print("Xtensa fixture passed: authored geometry, glyph routing, navigation, action isolation, battery, splash and stock flush")
++    records = status.stdout
++    require(len(records) % 19 == 0, "Unexpected QEMU IPC trace length")
++    frames = []
++    for offset in range(0, len(records), 19):
++        payload = records[offset:offset+19]
++        require(payload[:7] == bytes.fromhex("11 00 7e 55 52 01 11"), "Unexpected Office tag-19 prefix")
++        # Stock normal plaintext forwarding prepends three zero metadata bytes after the opcode.
++        frames.append({"ipc_prefix": payload.hex(), "wire": (payload[2:3] + bytes(3) + payload[3:]).hex()})
++    return frames
+ 
+ 
+ def load(path, zip_hash, dsp_hash, *, only_dsp=False):
+@@ -341,6 +354,33 @@
+         dsp = archive.read("DSP.bin")
+     require(sha256(dsp).hexdigest() == dsp_hash, "Unexpected DSP member")
+     return dsp
++
++
++def office_contract(raw, fence, work):
++    if fence is None:
++        (work / "office_actions.inc").write_text("#define OFFICE_ACTIONS 0\n")
++        return None
++    require(re.fullmatch(r"[0-9a-f]{12}", fence) and fence != "000000000000",
++            "Expected a nonzero six-byte lowercase Office fencing tag")
++    package = json.loads(raw)
++    pages = package["pages"]
++    page_id, entry = 7, package["entry"]
++    ordered = [entry, *sorted({int(page) for page in pages} - {entry})]
++    require(str(page_id) in pages and entry != page_id, "Office placement 7 unavailable")
++    office = pages[str(page_id)]
++    tiles = office.get("items", [])
++    ids = [tile.get("id") for tile in tiles]
++    require(office.get("title") == "Office Lights" and office.get("dpad") == "cursor"
++            and "presentation" not in office and len(ids) == 3 and set(ids) == {1, 2, 3}
++            and all(tile.get("action") is True and "link" not in tile and "back" not in tile for tile in tiles),
++            "Office Lights needs exactly the three saved action item IDs")
++    require(sum(tile.get("link") == page_id for tile in pages[str(entry)].get("items", [])) == 1,
++            "Expected one Office Lights route from Home")
++    content = f"#define OFFICE_ACTIONS 1\n#define OFFICE_PAGE {page_id}\n#define OFFICE_VIEW {ordered.index(page_id)}\n"
++    content += "#define OFFICE_ITEMS " + ", ".join(map(str, ids)) + "\n"
++    content += "#define OFFICE_FENCE " + ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(fence)) + "\n"
++    (work / "office_actions.inc").write_text(content)
++    return page_id
+ 
+ 
+ def main():
+@@ -358,11 +398,15 @@
+     parser.add_argument("--coverage", type=Path)
+     parser.add_argument("--deployed-r4", type=Path, required=True)
+     parser.add_argument("--deployed-visual", type=Path, required=True)
++    parser.add_argument("--deployed-r5", type=Path, required=True)
++    parser.add_argument("--office-fence")
++    parser.add_argument("--event-fixture", type=Path)
+     parser.add_argument("--icon-catalog", type=Path, required=True)
+     parser.add_argument("--render-dir", type=Path)
+     args = parser.parse_args()
+     if args.output:
+-        require(args.package_sha256 == R5_SHA, "Only the exact current saved revision 5 may emit a DSP ZIP")
++        require((args.package_sha256, args.office_fence) == (R10_PACKAGE_SHA, R10_FENCE),
++                "The exact saved revision 10 layout and Office Lights tag are required for an output ZIP")
+         require(args.output.name.endswith(".OFFLINE.zip"), "Use a new .OFFLINE.zip output path")
+     prefix = str(Path(args.tool_prefix).expanduser().resolve()) if "/" in args.tool_prefix else args.tool_prefix
+     stock = load(args.stock_v48, STOCK_ARCHIVE_SHA, STOCK_DSP_SHA)
+@@ -375,18 +419,29 @@
+     with ZipFile(args.stock_v48) as archive:
+         resources = archive.read("RES.bin")
+     require(sha256(resources).hexdigest() == STOCK_RES_SHA, "Unexpected stock resource digest")
++    r5 = load(args.deployed_r5, R5_ZIP_SHA, R5_DSP_SHA, only_dsp=True)
+     raw = args.device_package.read_bytes()
+     with TemporaryDirectory(prefix="authored-menu-proof-") as directory:
+         work = Path(directory)
+-        coverage = compile_package(raw, args.package_sha256, stock, work)
+-        render = make_layout(raw, args.icon_catalog.read_bytes(), stock, resources, work)
++        require(sha256(raw).hexdigest() == args.package_sha256, "The device package does not match its pinned digest")
++        office_page = office_contract(raw, args.office_fence, work)
++        coverage = compile_package(raw, args.package_sha256, stock, work, office_page)
++        if office_page is not None:
++            coverage["disabled_actions"] = [i for i in coverage["disabled_actions"] if not i.startswith("page 7 tile ")]
++            coverage["office_actions"] = {"page": office_page, "items": [1, 2, 3], "fence": args.office_fence}
++        render = make_layout(raw, args.icon_catalog.read_bytes(), stock, resources, work, office_page)
+         coverage["visuals"] = render[-1]
+         coverage["visuals"]["physical_only_icons"] = coverage.pop("icons")["physical_only"]
+         prepare(args.approved_png, work)
+-        candidate, symbols = build(prefix, work, stock, reference, working, office, header, authored, visual)
++        candidate, symbols = build(prefix, work, stock, reference, working, office, header, authored, visual, r5)
+         run([f"{prefix}-size", "-A", "handheld.o"], cwd=work, check=True)
+         print((work / "handheld.su").read_text(), flush=True)
+-        smoke(prefix, work, candidate, symbols)
++        frames = smoke(prefix, work, candidate, symbols)
++        require(len(frames) == (4 if office_page is not None else 0), "Unexpected Office fixture event count")
++    if args.event_fixture:
++        with args.event_fixture.open("x") as fixture:
++            json.dump(frames, fixture, indent=2)
++            fixture.write("\n")
+     if args.render_dir:
+         linked_renders(candidate, symbols, render, stock, args.render_dir)
+     if args.coverage:
+--- a/firmware/dsp-v48-native-menu/handheld.c
++++ b/firmware/dsp-v48-native-menu/handheld.c
+@@ -2,7 +2,7 @@
+ #include "splash.h"
+ #include <stdbool.h>
+ 
+-enum control { D = 4, LEFT = 7, RIGHT, UP, DOWN, OK, BACK };
++enum control { D = 4, BACK = 5, LEFT = 7, RIGHT, UP, DOWN, OK };
+ 
+ enum { ENTRY_VIEW = 0, LOCAL_BACK = 255, STOCK_POWER_KEYS = 0x4050 };
+ 
+@@ -27,15 +27,14 @@
+ extern const char stock_nodev_name[];
+ extern void *stock_page_manager;
+ 
+-/* Stock companion bit positions in protocol control ID order, including its reserved keys. */
+-static const uint8_t control_bits[] = {0, 1, 2, 3, 4, 6, 8, 7, 5, 13, 9, 10, 11, 14, 17, 12, 16, 15, 18};
++/* Stock report bit index to button ID. Chords and out-of-range bits have no ID. */
++static const uint8_t control_order[] __attribute__((section(".retired_fan.art"))) = {1, 2, 3, 4, 5, 9, 6, 8, 7, 11, BACK, 13, 16, 10, 14, 18, 17, 15, 19};
+ 
+ static unsigned control_id(uint32_t buttons)
+ {
+-    for (unsigned i = 0; i < sizeof control_bits; ++i)
+-        if (buttons == (UINT32_C(1) << control_bits[i]))
+-            return i + 1;
+-    return 0;
++    if (!buttons || (buttons & (buttons - 1)) || buttons >= (UINT32_C(1) << 19))
++        return 0;
++    return control_order[__builtin_ctz(buttons)];
+ }
+ 
+ #ifdef HANDHELD_LAYOUT
+@@ -137,7 +136,7 @@
+ 
+ #include "visual_layout.inc"
+ 
+-static const char battery_glyphs[][4] __attribute__((section(".retired_audio.art"))) = {
++static const char battery_glyphs[][4] __attribute__((section(".retired_fan.art"))) = {
+     "\xef\x89\x84", "\xef\x89\x83", "\xef\x89\x82", "\xef\x89\x81", "\xef\x89\x80",
+ };
+ 
+@@ -147,7 +146,7 @@
+     unsigned icon = handheld_state.battery_icon;
+     if (icon) {
+         stock_text_align(label, CENTER_ALIGN, MAIN);
+-        const struct palette *colors = &palettes[visual_pages[handheld_state.view].palette];
++        const struct palette *colors = &palettes[PALETTE_COUNT == 1 ? 0 : visual_pages[handheld_state.view].palette];
+         stock_text_color(label, icon & 8 ? colors->alert : colors->muted, MAIN);
+         place(label, battery_glyphs[(icon & 7) - 1], 198, 22, 28, 18);
+     } else {
+@@ -179,60 +178,51 @@
+ 
+ #include "visual_font.inc"
+ 
+-enum { FIRST_ICON = 0xe100, FIRST_TITLE = 0xe200,
+-       ICON_COUNT = sizeof icon_glyphs / sizeof *icon_glyphs - 1,
+-       TITLE_COUNT = sizeof title_glyphs / sizeof *title_glyphs - 1 };
++enum { FIRST_ART = 0xe100 };
+ 
+ extern bool stock_glyph_desc(const void *, void *, uint32_t, uint32_t);
+ extern const uint8_t *stock_glyph_bitmap(const void *, uint32_t);
+ 
+-static const struct native_cmap icon_map __attribute__((section(".retired_fan.art"))) = {
+-    FIRST_ICON, ICON_COUNT, 1, NULL, NULL, 0, 2
+-};
+-static const struct native_font_data icon_data __attribute__((section(".retired_fan.art"))) = {
+-    icon_pixels, icon_glyphs, &icon_map, NULL, (2u << 25) | (1u << 16), NULL
+-};
+-
+-static bool icon_character(uint32_t character)
+-{
+-    return character >= FIRST_ICON && character < FIRST_ICON + ICON_COUNT;
+-}
+-
+-__attribute__((noinline, section(".retired_audio")))
+ static bool describe_glyph(const void *font, void *result, uint32_t character, uint32_t next)
+ {
+-    return stock_glyph_desc(icon_character(character) ? font : stock_compact_font, result, character, next);
++    (void)font;
++    unsigned index = character - FIRST_ART;
++    if (index >= ART_COUNT)
++        return stock_glyph_desc(stock_compact_font, result, character, next);
++    const struct packed_glyph *glyph = &art_glyphs[index];
++    struct glyph_result *native = result;
++    native->advance = glyph->advance;
++    native->w = glyph->w & 0x7f;
++    native->h = glyph->h;
++    native->x = (glyph->xy & 7) | ((glyph->w >> 4) & 8);
++    native->y = (glyph->xy >> 3) - 16;
++    native->bpp = 1;
++    return true;
+ }
+ 
+ __attribute__((noinline, section(".retired_audio")))
+ static const uint8_t *glyph_bitmap(const void *font, uint32_t character)
+ {
+-    return stock_glyph_bitmap(icon_character(character) ? font : stock_compact_font, character);
+-}
+-
+-const struct native_font authored_font __attribute__((section(".retired_fan.art"))) = {
+-    describe_glyph, glyph_bitmap, 16, 3, 0, &icon_data, NULL, NULL
+-};
+-const struct native_font spotlight_font __attribute__((section(".retired_fan.art"))) = {
+-    describe_glyph, glyph_bitmap, 30, 4, 0, &icon_data, NULL, NULL
+-};
+-
+-static const struct native_cmap title_map __attribute__((section(".retired_fan.art"))) = {
+-    FIRST_TITLE, TITLE_COUNT, 1, NULL, NULL, 0, 2
+-};
+-static const struct native_font_data title_data __attribute__((section(".retired_fan.art"))) = {
+-    title_pixels, title_glyphs, &title_map, NULL, (1u << 25) | (1u << 16), NULL
+-};
+-const struct native_font title_font __attribute__((section(".retired_fan.art"))) = {
+-    stock_glyph_desc, stock_glyph_bitmap, 32, 4, 0, &title_data, NULL, NULL
+-};
++    (void)font;
++    unsigned index = character - FIRST_ART;
++    return index < ART_COUNT ? art_pixels + art_offsets[index] :
++                              stock_glyph_bitmap(stock_compact_font, character);
++}
++
++#define ART_FONT(name, height, base) \
++const struct native_font name __attribute__((section(".retired_fan.art"))) = { \
++    describe_glyph, glyph_bitmap, height, base, 0, NULL, NULL, NULL \
++}
++ART_FONT(authored_font, 16, 3);
++ART_FONT(spotlight_font, 30, 4);
++ART_FONT(title_font, 32, 4);
+ 
+ static void draw(struct stock_label *label)
+ {
+     void *container = stock_nodev.container;
+     unsigned view = handheld_state.view;
+     const struct visual_page *page = &visual_pages[view];
+-    const struct palette *colors = &palettes[page->palette];
++    const struct palette *colors = &palettes[PALETTE_COUNT == 1 ? 0 : page->palette];
+     stock_bg_color(container, colors->panel, MAIN);
+     unsigned i = 0;
+     for (unsigned child = FIRST_WIDGET_CHILD; child < MENU_END; ++child) {
+@@ -265,7 +255,7 @@
+                        colors->text : colors->muted;
+         stock_text_font(widget, font, MAIN);
+         stock_text_color(widget, ink, MAIN);
+-        stock_text_align(widget, style == END ? RIGHT_ALIGN : filled ||
++        stock_text_align(widget, style == END ? RIGHT_ALIGN : (filled && !(item->top_pad & TILE_COLUMNS)) ||
+                          style == CENTER_RULE || style == SPOTLIGHT ? CENTER_ALIGN : LEFT_ALIGN, MAIN);
+         stock_bg_opacity(widget, filled ? 255 : 0, MAIN);
+         if (filled)
+@@ -276,7 +266,7 @@
+             stock_border_color(widget, adjust && focused ? colors->focus : colors->line, MAIN);
+         }
+         stock_radius(widget, tile || adjust ? TILE_RADIUS : 0, MAIN);
+-        stock_pad_top(widget, item->top_pad, MAIN);
++        stock_pad_top(widget, item->top_pad & ~TILE_COLUMNS, MAIN);
+         place(widget, item->text, item->x, item->y, item->w, item->h);
+     }
+ }
+@@ -349,23 +339,27 @@
+     const uint8_t *limit = stream + length;
+     while (stream != limit) {
+         unsigned token = *stream++;
+-        size_t count = (token & 0x7f) + 1;
++        size_t count;
++        const uint8_t *previous;
+         if (token & 0x80) {
+-            count += 2;
+-            if (stream == limit || count > (size_t)(end - out))
++            if (stream == limit)
+                 return false;
+-            size_t distance = *stream++ + 1;
++            count = ((token & 0x7f) >> 2) + 3;
++            size_t distance = ((token & 3) << 8) + *stream++ + 1;
+             if (distance > (size_t)(out - pixels))
+                 return false;
+-            const uint8_t *previous = out - distance;
+-            while (count--)
+-                *out++ = *previous++;
++            previous = out - distance;
+         } else {
+-            if (count > (size_t)(limit - stream) || count > (size_t)(end - out))
++            count = token + 1;
++            if (count > (size_t)(limit - stream))
+                 return false;
+-            while (count--)
+-                *out++ = *stream++;
+-        }
++            previous = stream;
++            stream += count;
++        }
++        if (count > (size_t)(end - out))
++            return false;
++        while (count--)
++            *out++ = *previous++;
+     }
+     return out == end;
+ }
+@@ -535,6 +529,20 @@
+ }
+ #endif
+ 
++#if OFFICE_ACTIONS
++extern void stock_ipc_send(unsigned tag, const uint8_t *payload, unsigned length);
++
++static __attribute__((noinline)) void send_office_item(unsigned id, const uint8_t *stamp)
++{
++    /* The ARM copies the entire stock envelope, then forwards the first 17 body bytes. */
++    uint8_t payload[0x302] __attribute__((aligned(4))) = {
++        17, 0, 0x7e, 'U', 'R', 1, 0x11, OFFICE_PAGE, id,
++        stamp[0], stamp[1], stamp[2], stamp[3], OFFICE_FENCE
++    };
++    stock_ipc_send(19, payload, sizeof payload);
++}
++#endif
++
+ static void open_view(struct stock_label *label, const struct screen *screen,
+                       unsigned destination, unsigned key)
+ {
+@@ -586,6 +594,18 @@
+     unsigned key = control_id(report->buttons);
+     if (!key || key == handheld_state.transition_key)
+         return;
++#if OFFICE_ACTIONS
++    if (key == OK) {
++        /* ponytail: The existing RAM word holds a 16-bit folded timestamp.
++           A fold collision drops a fresh OK; the wire retains all four bytes. */
++        const uint8_t *time = report->timestamp;
++        unsigned stamp = (time[0] ^ time[2]) | ((time[1] ^ time[3]) << 8);
++        if (handheld_state.have_ok_stamp && handheld_state.ok_stamp == stamp)
++            return;
++        handheld_state.have_ok_stamp = 1;
++        handheld_state.ok_stamp = stamp;
++    }
++#endif
+ 
+     struct stock_label *label = stock_get_child(stock_nodev.container, 1);
+     if (!label || label->class_pointer != stock_label_class)
+@@ -599,7 +619,15 @@
+     } else if (key == BACK) {
+         open_view(label, screen, screen->hard_back, key);
+     } else if (screen->cursor && key == OK) {
+-        open_view(label, screen, screen->destinations[handheld_state.focus], key);
++#if OFFICE_ACTIONS
++        if (view == OFFICE_VIEW) {
++            static const uint8_t ids[] = {OFFICE_ITEMS};
++            if (stock_get_child(stock_nodev.container, MENU_END - 1))
++                send_office_item(ids[handheld_state.focus], report->timestamp);
++            return;
++        }
++#endif
++        open_view(label, screen, screen->destinations[handheld_state.focus], OFFICE_ACTIONS ? 0 : key);
+     } else if (screen->cursor) {
+         move_focus(label, key, screen->count);
+     }
+--- a/firmware/dsp-v48-native-menu/menu.h
++++ b/firmware/dsp-v48-native-menu/menu.h
+@@ -41,11 +41,13 @@
+     SPOTLIGHT, PASSIVE, SMALL_TITLE
+ };
+ 
++enum { TILE_COLUMNS = 1 << 7 };
++
+ struct widget {
+     const char *text;
+     uint8_t x, w, h, style;
+     uint16_t y;
+-    uint8_t focus, top_pad;
++    uint8_t focus, top_pad;  /* High bit selects the tile column layout. */
+ };
+ 
+ struct visual_page {
+@@ -59,54 +61,50 @@
+ 
+ _Static_assert(sizeof(struct palette) == 16 && sizeof(struct visual_page) == 8, "palette storage");
+ 
+-struct native_glyph {
+-    uint32_t offset, advance;
+-    uint16_t w, h;
++/* Retail callback result offsets verified in stock DSP at 0x20018fb3–0x2001901b. */
++struct glyph_result {
++    uint16_t advance, w, h;
+     int16_t x, y;
++    uint8_t bpp;
+ };
+ 
+-struct native_cmap {
+-    uint32_t start;
+-    uint16_t length, first;
+-    const void *sparse, *offsets;
+-    uint16_t count;
+-    uint8_t kind;
++struct packed_glyph {
++    uint8_t advance, w, h, xy;
+ };
+ 
+-struct native_font_data {
+-    const uint8_t *pixels;
+-    const struct native_glyph *glyphs;
+-    const struct native_cmap *map;
+-    const void *kerning;
+-    uint32_t flags;
+-    void *cache;
+-};
++_Static_assert(sizeof(struct packed_glyph) == 4 && offsetof(struct glyph_result, bpp) == 10,
++               "art storage and retail glyph result");
+ 
+ struct native_font {
+     bool (*describe)(const void *, void *, uint32_t, uint32_t);
+     const uint8_t *(*bitmap)(const void *, uint32_t);
+     uint16_t line_height, baseline;
+     uint32_t decoration;
+-    const struct native_font_data *data;
++    const void *data;
+     const void *fallback, *user;
+ };
+ 
+-_Static_assert(sizeof(struct native_glyph) == 16 && sizeof(struct native_cmap) == 20,
+-               "retail glyph and cmap records");
+-_Static_assert(offsetof(struct native_font, data) == 16 &&
+-               offsetof(struct native_font_data, flags) == 16 &&
+-               offsetof(struct native_font_data, cache) == 20, "retail LVGL font data offsets");
++_Static_assert(offsetof(struct native_font, data) == 16, "retail font data offset");
+ 
+ extern const struct native_font authored_font, spotlight_font, title_font;
+ 
+ #ifdef HANDHELD
++#include "office_actions.inc"
+ /* The native menu can use one alignment word cleared at DSP startup. */
+ struct handheld_ram {
+     uint8_t view : 4;
+     uint8_t focus : 2;
++#if OFFICE_ACTIONS
++    uint8_t startup : 2;
++    uint8_t battery_icon : 4;
++    uint8_t transition_key : 3;
++    uint8_t have_ok_stamp : 1;
++    uint16_t ok_stamp;
++#else
+     uint8_t battery_icon;  /* Zero until a valid stock status report. */
+     uint8_t transition_key;
+     uint8_t startup;
++#endif
+ };
+ 
+ _Static_assert(sizeof(struct handheld_ram) <= 4, "handheld state fits the alignment word");
+--- a/firmware/dsp-v48-native-menu/smoke.c
++++ b/firmware/dsp-v48-native-menu/smoke.c
+@@ -401,27 +401,14 @@
+ 
+ bool fixture_glyph_desc(const void *font, void *result, uint32_t code, uint32_t next)
+ {
++    (void)result;
+     (void)next;
+-    if (font == stock_compact_font)
+-        return code == 'A';
+-    const struct native_font_data *format = ((const struct native_font *)font)->data;
+-    unsigned index = code - format->map->start;
+-    unsigned bpp = code >= 0xe200u ? 1 : 2;
+-    if (index >= format->map->length || format->flags != ((bpp << 25) | (1u << 16)) ||
+-        format->kerning || format->cache || format->map->kind != 2)
+-        return false;
+-    *(const struct native_glyph **)result = &format->glyphs[index + format->map->first];
+-    return true;
++    return font == stock_compact_font && code == 'A';
+ }
+ 
+ const uint8_t *fixture_glyph_bitmap(const void *font, uint32_t code)
+ {
+-    const struct native_glyph *glyph = NULL;
+-    if (!fixture_glyph_desc(font, &glyph, code, 0))
+-        return NULL;
+-    if (font == stock_compact_font)
+-        return stock_compact_font;
+-    return ((const struct native_font *)font)->data->pixels + glyph->offset;
++    return font == stock_compact_font && code == 'A' ? stock_compact_font : NULL;
+ }
+ 
+ #define SET_STYLE(suffix, member) \
+@@ -494,9 +481,14 @@
+ {
+     ++returned_home;
+ }
++#if OFFICE_ACTIONS
++extern void fixture_trace_ipc(const uint8_t *);
++static uint8_t last_frame[19];
++#else
+ static uint8_t last_frame[13];
++#endif
+ static const uint8_t *expected_raw;
+-static unsigned normalized, sent, battery_updates;
++static unsigned normalized, sent, battery_updates, expected_sends;
+ static uint8_t battery_argument;
+ 
+ struct report_message {
+@@ -551,6 +543,9 @@
+     for (unsigned i = sizeof last_frame; i < length; ++i)
+         if (payload[i])
+             ++errors;
++#if OFFICE_ACTIONS
++    fixture_trace_ipc(last_frame);
++#endif
+     ++sent;
+ }
+ 
+@@ -834,7 +829,9 @@
+         const struct widget *item = &page->widgets[i++];
+         CHECK(equal(label->text, item->text) && geometry(label, item->x, item->y, item->w, item->h));
+         CHECK(item->x + item->w <= 240 && item->y + item->h <= 320);
+-        CHECK(label->pad_top == item->top_pad);
++        CHECK(label->pad_top == (item->top_pad & ~TILE_COLUMNS));
++        if (item->top_pad & TILE_COLUMNS)
++            CHECK(label->align == 1);
+         bool focused = screens[view].cursor && focus == item->focus;
+         if (item->style == TITLE)
+             CHECK(label->font == &title_font);
+@@ -859,20 +856,80 @@
+         }
+         if (item->style == END)
+             CHECK(label->align == 3);
+-        if ((uint8_t)item->text[0] == 0xee) {
+-            uint32_t code = 0xe000u | ((uint8_t)item->text[1] & 63u) << 6 |
+-                           ((uint8_t)item->text[2] & 63u);
++        unsigned visible_marks = 0;
++        for (const uint8_t *text = (const uint8_t *)item->text; *text; ++text) {
++            if (*text != 0xee)
++                continue;
++            uint32_t code = 0xe000u | ((text[1] & 63u) << 6) | (text[2] & 63u);
+             const struct native_font *font = label->font;
+-            const struct native_glyph *glyph = NULL;
+-            CHECK(font->describe(font, &glyph, code, 0));
+-            CHECK(glyph && glyph->w > 0 && glyph->h > 0);
+-            CHECK(font->bitmap(font, code) == font->data->pixels + glyph->offset);
++            struct glyph_result glyph = {0};
++            CHECK(font->describe(font, &glyph, code, 0) && glyph.advance > 0 && glyph.bpp == 1);
++            CHECK((glyph.w == 0) == (glyph.h == 0));
++            if (glyph.w) {
++                CHECK(font->bitmap(font, code));
++                ++visible_marks;
++            }
++            text += 2;
+         }
++        if (item->top_pad & TILE_COLUMNS)
++            CHECK(visible_marks == 1);
+     }
+     CHECK(authored_font.bitmap(&authored_font, 'A') == stock_compact_font);
+-    CHECK(i == page->count && sent == 0 && errors == 0);
++    CHECK(i == page->count && errors == 0);
+     return 0;
+ }
++
++#if OFFICE_ACTIONS
++static bool office_packet(unsigned id, uint32_t stamp)
++{
++    const uint8_t wanted[] = {
++        17, 0, 0x7e, 'U', 'R', 1, 0x11, OFFICE_PAGE, id,
++        stamp, stamp >> 8, stamp >> 16, stamp >> 24, OFFICE_FENCE
++    };
++    for (unsigned i = 0; i < sizeof wanted; ++i)
++        if (wanted[i] != last_frame[i])
++            return false;
++    return true;
++}
++
++static int check_office_items(void)
++{
++    const unsigned ok = 0x200;
++    const uint8_t items[] = {OFFICE_ITEMS};
++    uint32_t stamp = 0x12345678;
++    CHECK(check_frame(OFFICE_VIEW, 0) == 0);
++    press(ok, stamp);
++    CHECK(sent == ++expected_sends && office_packet(items[0], stamp));
++    press(ok, stamp);  /* Exact phase-1 echo. */
++    for (unsigned phase = 0; phase <= 5; ++phase)
++        if (phase != 1)
++            raw_report(10, ok, phase, 0, stamp + 1 + phase);
++    raw_report(10, ok, 1, 1, stamp + 7);
++    raw_report(10, ok | 1, 1, 0, stamp + 8);
++    raw_report(9, ok, 1, 0, stamp + 9);
++    CHECK(sent == expected_sends);
++    stamp += 0x10000;  /* A fresh OK with the same low two timestamp bytes. */
++    press(ok, stamp);
++    CHECK(sent == ++expected_sends && office_packet(items[0], stamp));
++
++    press(0x80, stamp + 1);
++    CHECK(check_frame(OFFICE_VIEW, 1) == 0);
++    press(ok, stamp);  /* An echo of the last accepted OK cannot change source on focus move. */
++    CHECK(sent == expected_sends);
++    stamp += 2;
++    press(ok, stamp);
++    CHECK(sent == ++expected_sends && office_packet(items[1], stamp));
++    press(0x100, stamp + 1);
++    press(0x2000, stamp + 2);
++    CHECK(check_frame(OFFICE_VIEW, 2) == 0);
++    stamp += 3;
++    press(ok, stamp);
++    CHECK(sent == ++expected_sends && office_packet(items[2], stamp));
++    press(0x20, stamp + 1);
++    CHECK(check_frame(OFFICE_VIEW, 0) == 0 && sent == expected_sends);
++    return 0;
++}
++#endif
+ 
+ static int check_authored_navigation(void)
+ {
+@@ -1008,7 +1065,7 @@
+     press(0x4000, 251);
+     press(0x10, 252);
+     press(0x40, 253);
+-    CHECK(normalized == n + 3 && sent == 0 && errors == 0);
++    CHECK(normalized == n + 3 && sent == expected_sends && errors == 0);
+     return 0;
+ }
+ 
+--- a/firmware/dsp-v48-native-menu/smoke.S
++++ b/firmware/dsp-v48-native-menu/smoke.S
+@@ -45,6 +45,17 @@
+     movi.n a2, 1
+     simcall
+ 
++/* Write the checked IPC prefix to fixture stdout through Xtensa semihosting. */
++.global fixture_trace_ipc
++fixture_trace_ipc:
++    entry a1, 32
++    mov.n a4, a2
++    movi.n a2, 4
++    movi.n a3, 1
++    movi a5, 19
++    simcall
++    retw.n
++
+ .section .registration_literal,"a",@progbits
+     .incbin "callback.bin"
+ 
+--- a/firmware/dsp-v48-native-menu/authored.py
++++ b/firmware/dsp-v48-native-menu/authored.py
+@@ -51,7 +51,7 @@
+             for char, index in indices.items()}
+ 
+ 
+-def compile_package(raw, digest, stock, work):
++def compile_package(raw, digest, stock, work, office_page=None):
+     check(sha256(raw).hexdigest() == digest, "input does not match the supplied SHA-256")
+     check(0 < len(raw) <= 8192, "device package length")
+     try:
+@@ -88,7 +88,7 @@
+     def label(value, max_bytes, where):
+         check(isinstance(value, str) and value.strip() == value and 1 <= len(value.encode()) <= max_bytes
+               and all(char.isprintable() for char in value), f"{where} label")
+-        return value
++        return value.replace("\u2212", "-")
+ 
+     def width(value):
+         check(all(char in glyphs for char in value), f"label lacks a compact glyph: {value!r}")
+@@ -236,11 +236,11 @@
+                         str(hard_back), str(len(tiles)), str(int(dpad == "cursor")), str(parent), str(focus))) + "},")
+     (work / "authored_menu.inc").write_text("static const struct screen screens[] = {\n" +
+                                              "\n".join(emitted) + "\n};\n")
+-    write_fixture(work, ids, parsed, routes)
++    write_fixture(work, ids, parsed, routes, office_page)
+     return report
+ 
+ 
+-def write_fixture(work, ids, parsed, routes):
++def write_fixture(work, ids, parsed, routes, office_page):
+     """Exercise every rendered page and local route using stock companion reports."""
+     indexes = {page: index for index, page in enumerate(ids)}
+     masks = {"soft_1": 1, "soft_2": 2, "soft_3": 4, "soft_4": 8, "back": 1 << 10}
+@@ -248,11 +248,13 @@
+     tests = []
+ 
+     def expect(page, focus):
+-        tests.append(f"    CHECK(check_frame({indexes[page]}, {focus}) == 0);")
++        tests.append(f"    CHECK(check_frame({indexes[page]}, {focus}) == 0 && sent == expected_sends);")
+ 
+     def press(mask, page, focus):
+-        tests.append(f"    press({mask:#x}, {len(tests) + 1});")
++        stamp = len(tests) + 1
++        tests.append(f"    press({mask:#x}, {stamp});")
+         expect(page, focus)
++        return stamp
+ 
+     def move(page, start, end):
+         if start & 1 and not end & 1:
+@@ -283,10 +285,13 @@
+                 mask = ok
+             else:
+                 mask = masks[context.split()[-1]]
+-            press(mask, target, 0)
++            stamp = press(mask, target, 0)
+             tests.append(f"    raw_report(10, {mask:#x}, 2, 0, {len(tests) + 1});")
+             expect(target, 0)
+-            press(mask, target, 0)
++            tests.append(f"    press({mask:#x}, {stamp});")
++            expect(target, 0)
++            if target == office_page:
++                tests.append("    CHECK(check_office_items() == 0);")
+             visit(target)
+             child_soft, child_back = parsed[target][6:8]
+             exits = [key for key, destination in zip(masks.values(), (*child_soft, child_back))
+@@ -299,7 +304,7 @@
+         if dpad == "cursor" and all(destination in (NONE, BACK) for destination in links):
+             for tile in range(len(tiles)):
+                 focus = move(page, focus, tile)
+-                if links[tile] == NONE:
++                if links[tile] == NONE and page != office_page:
+                     press(ok, page, focus)
+ 
+     visit(ids[0])
+--- a/firmware/dsp-v48-native-menu/visual.py
++++ b/firmware/dsp-v48-native-menu/visual.py
+@@ -15,7 +15,9 @@
+ 
+ R5_SHA = "222646b8b0bc537b7d01dae08ec1233ac2c46531d19aa0de401fcd4be6cb5a08"
+ CATALOG_SHA = "1ee002143163891b26e8d892cbc1577ffd473ad9128a41cbf67b41717e596469"
+-FIRST_ICON, FIRST_TITLE = 0xE100, 0xE200
++FIRST_ICON, FIRST_TITLE, FIRST_TILE = 0xE100, 0xE200, 0xE300
++TILE_TEXT_X, TILE_TEXT_W = 23, 75
++TILE_ICON_CENTER, TILE_LEFT_LAYOUT = 11, 0x80
+ 
+ TITLE, MARK, MUTED, VALUE_RULE, CENTER_RULE, END, TILE, STEP, CAPTION, DISABLED, SPOTLIGHT, PASSIVE, SMALL_TITLE = range(13)
+ 
+@@ -64,7 +66,7 @@
+                 f'stroke-linejoin="round">{inset}</svg></body>')
+             data = page.locator("svg").screenshot(omit_background=True, animations="disabled")
+             alpha = Image.open(BytesIO(data)).getchannel("A").resize((size, size), Image.Resampling.LANCZOS)
+-            mask = alpha.point(lambda x: (x * 3 + 127) // 255 * 85)
++            mask = alpha.point(lambda x: 255 if x >= 95 else 0)
+             assert mask.getbbox() and size % 2 == 0
+             icons[key, size, advance] = mask
+         browser.close()
+@@ -72,21 +74,34 @@
+ 
+ 
+ def font_include(name, glyphs, bpp):
+-    data, table = bytearray(), ["    {0},"]
++    # The width byte also carries the high bit of the horizontal bearing.
++    data, table, offsets = bytearray(), [], []
++    bitmaps = {}
+     for mask, advance, baseline, top in glyphs:
+-        start = len(data)
+-        x, y, right, bottom = mask.getbbox()
+-        values = list(mask.crop((x, y, right, bottom)).get_flattened_data())
++        bounds = mask.getbbox() if mask else None
++        x, y, right, bottom = bounds or (0, 0, 0, 0)
++        values = list(mask.crop(bounds).get_flattened_data()) if bounds else []
++        packed = bytearray()
+         pixels_per_byte = 8 // bpp
+         values.extend([0] * (-len(values) % pixels_per_byte))
+         for i in range(0, len(values), pixels_per_byte):
+             byte = 0
+             for value in values[i:i+pixels_per_byte]:
+                 byte = (byte << bpp) | (value >> (8-bpp))
+-            data.append(byte)
+-        table.append(f"    {{{start}, {advance << 4}, {right-x}, {bottom-y}, {x}, {baseline-top-bottom}}},")
+-    return (c_array(name + "_pixels", data) + f"\nstatic const struct native_glyph {name}_glyphs[] = {{\n" +
+-            "\n".join(table) + "\n};\n")
++            packed.append(byte)
++        start = bitmaps.setdefault(bytes(packed), len(data))
++        if start == len(data):
++            data.extend(packed)
++        y_offset = baseline-top-bottom if bounds else 0
++        check(0 <= start <= 0xffff and max(advance, right-x, bottom-y) <= 255 and
++              right-x < 128 and x <= 15 and -16 <= y_offset <= 15, "art glyph exceeds its packed bounds")
++        offsets.append(str(start))
++        xy = ((y_offset + 16) << 3) | (x & 7)
++        width = (right - x) | ((x & 8) << 4)
++        table.append(f"    {{{advance}, {width}, {bottom-y}, {xy}}},")
++    return (c_array(name + "_pixels", data) + f"\nstatic const struct packed_glyph {name}_glyphs[] = {{\n" +
++            "\n".join(table) + "\n};\n" +
++            f"static const uint16_t {name}_offsets[] = {{{', '.join(offsets)}}};\n")
+ 
+ 
+ def title_mask(title, face, width, is_template):
+@@ -137,7 +152,7 @@
+                 continue
+             left, top, right, bottom = bounds
+             rest, slices = fit(end)
+-            cost = 16 + ((right-left)*(bottom-top)+7)//8 + rest
++            cost = 6 + ((right-left)*(bottom-top)+7)//8 + rest
+             if best is None or cost < best[0]:
+                 best = cost, (region, *slices)
+         return best
+@@ -145,7 +160,7 @@
+     return fit(0)[1]
+ 
+ 
+-def make_layout(raw, catalog, stock, resources, work):
++def make_layout(raw, catalog, stock, resources, work, office_page=None):
+     expect = stock[0x4AA38:0x4AA50]
+     check(expect == bytes.fromhex("00ff00000055aaff00112233445566778899aabbccddeeff") and
+           unpack_from("<4I", stock, 0x66554) == (0x2004AA50, 0x2004AA40, 0x2004AA38, 0x2004AA3C),
+@@ -155,30 +170,56 @@
+     order = [package["entry"], *sorted(pages.keys() - {package["entry"]})]
+     compact, large = font_faces(stock, resources)
+     palettes, references, names = resolve_themes(package, order)
+-    used, titles = {}, {}
++    used, titles, tile_variants, advances = {}, {}, {}, {}
++    tile_columns = []
+     title_sizes = {}
+ 
+     def mark(icon, size=14, extra=0):
+         if icon is None:
+             return ""
+-        return used.setdefault((icon, size, size + extra), chr(FIRST_ICON + len(used)))
++        advance = size + extra
++        glyph = used.setdefault((icon, size, advance), chr(FIRST_ICON + len(used)))
++        advances[glyph] = advance
++        return glyph
+ 
+     def reading(field, size=14, extra=0):
+         icon = mark(field.get("icon"), size, extra)
+         return (icon + " " if icon else "") + field["label"]
+ 
+     def width(text):
+-        return sum((compact[c][0] + 8) // 16 if c in compact else
+-                   next(advance for (_, _, advance), ch in used.items() if c == ch)
+-                   for c in text)
+-
+-    def wrap(text, limit):
+-        if width(text) <= limit:
+-            return text
+-        for i, char in reversed(list(enumerate(text))):
+-            if char == " " and max(width(text[:i]), width(text[i + 1:])) <= limit:
+-                return text[:i] + "\n" + text[i + 1:]
+-        check(False, f"tile does not fit: {text!r}")
++        return sum((compact[c][0] + 8) // 16 if c in compact else advances[c] for c in text)
++
++    def wrap(text, limit, max_rows=2):
++        words = text.replace("\u2212", "-").split()
++        lines = []
++        for word in words:
++            check(width(word) <= limit, f"tile word does not fit: {word!r}")
++            if lines and width(lines[-1] + " " + word) <= limit:
++                lines[-1] += " " + word
++            else:
++                lines.append(word)
++        check(len(lines) <= max_rows, f"tile does not fit: {text!r}")
++        return "\n".join(lines)
++
++    def tile_text(item, page, index):
++        # Each source line carries its own leading advance in the shared compact face.
++        icon = item["icon"]
++        label = item["label"]
++        lines = wrap(label, TILE_TEXT_W, 3).split("\n")
++        icon_row = (len(lines) - 1) // 2
++        icon_center_y = len(lines) * 8 - icon_row * 16
++        rendered = []
++        for row, line in enumerate(lines):
++            advance = TILE_TEXT_X + (TILE_TEXT_W - width(line)) // 2
++            name = icon if row == icon_row else None
++            if name:
++                mark(name, 14)
++            variant = name, advance, icon_center_y if name else 0
++            glyph = tile_variants.setdefault(variant, chr(FIRST_TILE + len(tile_variants)))
++            advances[glyph] = advance
++            rendered.append(glyph + line)
++        tile_columns.append({"page": page, "tile": index, "label": label, "lines": lines})
++        return "\n".join(rendered)
+ 
+     layouts = {}
+     for key in order:
+@@ -192,7 +233,7 @@
+             elif style == VALUE_RULE:
+                 check(sum((large[c][0] + 15) // 16 for c in text) <= w, f"page {key} large font fit")
+             else:
+-                available = w - (6 if style in (TILE, PASSIVE) else 0)
++                available = w - (4 if style in (TILE, PASSIVE) else 0)
+                 check(all(width(line) <= available for line in text.split("\n")), f"page {key} line fit: {text!r}")
+             widgets.append((text, x, y, w, h, style, index))
+ 
+@@ -241,16 +282,31 @@
+             add("--\n\n--", 184, 157, 42, 48, END)
+         else:
+             items = page.get("items", ())
+-            if any(item.get("action") for item in items):
++            music = presentation == "music"
++            if music:
++                check(set(fields) == {"now_playing", "playback_state", "tv_volume", "tv_mute"},
++                      "Music field layout outside the verified saved shape")
++                add(reading(fields["now_playing"]) + "\nUnavailable\n" +
++                    reading(fields["playback_state"]) + " --\n" +
++                    reading(fields["tv_volume"]) + " / " + reading(fields["tv_mute"]) + " --",
++                    14, 74, 212, 64, MUTED)
++            elif any(item.get("action") for item in items) and key != office_page:
+                 add(" Actions unavailable", 11, 50, 177, 16, MUTED)
+-            elif page.get("dpad") == "cursor":
+-                add("Menu mode", 14, 50, 174, 16, MUTED)
+             for i, item in enumerate(items):
+-                add(wrap(reading(item), 97), 123 if i & 1 else 14, 145 if i & 2 else 78,
+-                    103, 49, PASSIVE if item.get("action") else TILE, i)
+-            y = 211 if items else 78
+-            for i, field in enumerate(fields.values()):
+-                add(reading(field) + ": Unavailable", 14, y+16*i, 212, 16, MUTED)
++                if item.get("icon"):
++                    text = tile_text(item, key, i)
++                    height = 56
++                else:
++                    text = wrap(reading(item), 97)
++                    height = 49
++                active = key == office_page
++                y = (207 if i & 2 else 145) if music else (145 if i & 2 else 78)
++                add(text, 123 if i & 1 else 14, y, 103, height,
++                    PASSIVE if item.get("action") and not active else TILE, i)
++            if not music:
++                y = 211 if items else 78
++                for i, field in enumerate(fields.values()):
++                    add(reading(field) + ": Unavailable", 14, y+16*i, 212, 16, MUTED)
+         for i in range(4):
+             control = page["controls"].get(f"soft_{i+1}")
+             if control:
+@@ -258,25 +314,49 @@
+                 add(caption, 60*i+1, 274, 58, 46, DISABLED if control.get("action") else CAPTION)
+         layouts[key] = widgets
+     stock_icons = raster_icons(catalog, used)
+-    icon_rows = [(mask, advance, 26 if size == 24 else 13,
++    icon_rows = [(used[name, size, advance], mask, advance, 26 if size == 24 else 13,
+                   1 if size in (14, 24) else 0 if size == 16 else 2)
+-                 for (_, size, advance), mask in stock_icons.items()]
+-    title_rows = [(mask, mask.width, 28, 0) for mask in titles.values()]
+-    (work / "visual_font.inc").write_text(font_include("icon", icon_rows, 2) + font_include("title", title_rows, 1))
++                 for (name, size, advance), mask in stock_icons.items()]
++    tile_rows = []
++    for (icon, advance, center_y), char in tile_variants.items():
++        mask = None
++        if icon:
++            source = stock_icons[icon, 14, 14]
++            source = source.crop(source.getbbox())
++            x, y = TILE_ICON_CENTER - source.width // 2, center_y - source.height // 2
++            mask = Image.new("L", (x + source.width, y + source.height))
++            mask.paste(source, (x, y))
++        tile_rows.append((char, mask, advance, 13, 0))
++    # Do not store tile-only icons twice. Each variant shares identical trimmed pixel data.
++    direct = set("".join(row[0] for widgets in layouts.values() for row in widgets))
++    icon_rows = [row for row in icon_rows if row[0] in direct]
++    title_rows = [(char, mask, mask.width, 28, 0) for char, mask in titles.items()]
++    glyph_rows = [*icon_rows, *tile_rows, *title_rows]
++    codes = {row[0]: chr(FIRST_ICON + i) for i, row in enumerate(glyph_rows)}
++    tables = str.maketrans(codes)
++    layouts = {page: [(text.translate(tables), *geometry) for text, *geometry in widgets]
++               for page, widgets in layouts.items()}
++    (work / "visual_font.inc").write_text(font_include("art", [row[1:] for row in glyph_rows], 1) +
++                                          f"#define ART_COUNT {len(glyph_rows)}\n")
+     layout_src = []
+-    extra = {1: "dump", 5: "fan", 6: "fan", 7: "dump"} if order == [1, 5, 6, 7] else {}
++    column_tiles = {(tile["page"], tile["tile"]) for tile in tile_columns}
++    extra = {1: "dump", 5: "fan", 6: "fan", 7: "dump"} if {1, 5, 6, 7} <= set(order) else {}
+     for key in order:
+         section = f' __attribute__((section(".retired_{extra[key]}.art")))' if key in extra else ""
+         layout_src.append(f"static const struct widget page_{key}[]{section} = {{")
+         for text, x, y, w, h, style, index in layouts[key]:
+             pad = (h - 16 * (text.count("\n") + 1)) // 2 if style in (TILE, PASSIVE) else (
+                 14 if style == STEP else 6 if style in (CAPTION, DISABLED) else 0)
++            if style in (TILE, PASSIVE) and (key, index) in column_tiles:
++                pad |= TILE_LEFT_LAYOUT
+             layout_src.append(f"    {{{c_string(text)}, {x}, {w}, {h}, {style}, {y}, {index}, {pad}}},")
+         layout_src.append("};")
+     layout_src.append("static const struct visual_page visual_pages[] = {")
+     layout_src.extend(f"    {{page_{key}, sizeof page_{key} / sizeof *page_{key}, {references[key]}}}," for key in order)
+     layout_src.append("};\n")
+-    layout_src.append("static const struct palette palettes[] = {")
++    layout_src.append(f"#define PALETTE_COUNT {len(palettes)}")
++    palette_attr = ' __attribute__((section(".retired_fan.art"), used))' if len(palettes) <= 3 else ' __attribute__((used))'
++    layout_src.append(f"static const struct palette palettes[]{palette_attr} = {{")
+     layout_src.extend("    {" + ", ".join(f"NATIVE_RGB565(0x{word:04x})" for word in row) + "}," for row in palettes)
+     layout_src.append("};\n")
+     (work / "visual_layout.inc").write_text("\n".join(layout_src))
+@@ -284,13 +364,14 @@
+               "title_ink_px": title_sizes, "themes": names,
+               "palette_rows": len(palettes), "palette_bytes": len(palettes) * 16,
+               "raster_glyphs": [{"id": name, "size": size} for name, size, _ in used],
++              "icon_label_columns": tile_columns,
+               "maximum_new_labels": max(map(len, layouts.values())) + 1}
+-    return order, layouts, compact, large, used, stock_icons, titles, palettes, references, report
++    return order, layouts, compact, large, glyph_rows, codes, palettes, references, report
+ 
+ 
+ def linked_renders(dsp, symbols, render, stock, out):
+     """Verify linked geometry, fonts and palette data and paint native-size reference frames."""
+-    order, layouts, compact, large, used, icons, titles, palettes, references, _ = render
++    order, layouts, compact, large, glyph_rows, codes, palettes, references, _ = render
+     base = 0x20000000
+ 
+     def read(fmt, address):
+@@ -306,30 +387,35 @@
+                        for byte in source for shift in range(8-bits, -1, -bits))
+         return Image.frombytes("L", (w, h), result[:w*h])
+ 
+-    def bank(name, first, bits, patterns):
+-        _, _, _, _, _, data, fallback, user = read("<IIHHIIII", symbols[name])
+-        assert (fallback, user) == (0, 0)
+-        pixels, metrics, cmap, kern, flags, cache = read("<6I", data)
+-        assert (kern, flags, cache) == (0, (bits << 25) | (1 << 16), 0)
+-        assert read("<IHHIIHBB", cmap) == (first, len(patterns), 1, 0, 0, 0, 2, 0)
++    def bank(name, glyph_start, patterns):
++        describe, bitmap, _, _, _, data, fallback, user = read("<IIHHIIII", symbols[name])
++        assert (describe, bitmap) == (symbols["describe_glyph"], symbols["glyph_bitmap"])
++        assert (data, fallback, user) == (0, 0, 0)
++        pixels, metrics = symbols["art_pixels"], symbols["art_glyphs"]
+         result = {}
+-        for i, (char, mask, advance, baseline, top) in enumerate(patterns, 1):
+-            offset, stride, w, h, x, y = read("<IIHHhh", metrics + 16*i)
+-            assert stride == advance << 4
+-            shape = decode(dsp, pixels-base+offset, w, h, bits)
+-            full = Image.new("L", mask.size)
++        for i, (char, mask, advance, baseline, top) in enumerate(patterns, glyph_start):
++            assert ord(codes[char]) == FIRST_ICON + i
++            offset, = read("<H", symbols["art_offsets"] + 2*i)
++            stride, w, h, xy = read("<BBBB", metrics + 4*i)
++            x, y = (xy & 7) | ((w >> 4) & 8), (xy >> 3) - 16
++            w &= 0x7f
++            assert stride == advance
+             y_pos = baseline-h-y
+-            full.paste(shape, (x, y_pos-top))
+-            assert full.tobytes() == mask.tobytes(), hex(ord(char))
+-            result[char] = stride, shape, x, y_pos
++            shape = None
++            if mask is not None:
++                shape = decode(dsp, pixels-base+offset, w, h, 1)
++                full = Image.new("L", mask.size)
++                full.paste(shape, (x, y_pos-top))
++                assert full.tobytes() == mask.tobytes(), hex(ord(char))
++            else:
++                assert w == h == 0
++            result[codes[char]] = stride << 4, shape, x, y_pos
+         return result
+ 
+-    marks = bank("authored_font", FIRST_ICON, 2,
+-                 [(char, icons[name,size,advance], advance, 26 if size == 24 else 13,
+-                   1 if size in (14,24) else 0 if size == 16 else 2)
+-                  for (name,size,advance), char in used.items()])
+-    headings = bank("title_font", FIRST_TITLE, 1,
+-                    [(char, mask, mask.width, 28, 0) for char, mask in titles.items()])
++    title_at = next((i for i, row in enumerate(glyph_rows) if ord(row[0]) >= FIRST_TITLE
++                     and ord(row[0]) < FIRST_TILE), len(glyph_rows))
++    marks = bank("authored_font", 0, glyph_rows[:title_at])
++    headings = bank("title_font", title_at, glyph_rows[title_at:])
+ 
+     # Same normal gauge bucket recorded on the spare during the previous transfer.
+     battery = "\uf241"
+@@ -376,11 +462,22 @@
+                 "text" if style in (TITLE, SMALL_TITLE, TILE, CAPTION) else "muted")
+             font, line_height = ((headings,32) if style == TITLE else (large,39) if style == VALUE_RULE
+                                  else (compact,30 if style == SPOTLIGHT else 16))
+-            for row, line in enumerate(label.split("\n")):
++            left_column = pad & TILE_LEFT_LAYOUT
++            pad &= ~TILE_LEFT_LAYOUT
++            lines = label.split("\n")
++            if left_column:
++                for row, line in enumerate(lines):
++                    advance, shape, gx, gy = marks[line[0]]
++                    label_width = sum((compact[c][0]+8)//16 for c in line[1:])
++                    assert (advance+8)//16 == TILE_TEXT_X + (TILE_TEXT_W-label_width)//2
++                    if shape:
++                        assert gx == TILE_ICON_CENTER - shape.width//2
++                        assert gy + 16*row == 8*len(lines) - shape.height//2
++            for row, line in enumerate(lines):
+                 glyphs_for_line = [marks[c] if c in marks else font[c] for c in line]
+                 measure = sum((advance+8)//16 for advance, _, _, _ in glyphs_for_line)
+-                align = (w-measure)//2 if filled or style in (CENTER_RULE, SPOTLIGHT) or label == battery else (
+-                    w-measure if style == END else 0)
++                align = (w-measure)//2 if (filled and not left_column) or style in (CENTER_RULE, SPOTLIGHT) or label == battery else (
++                    w-measure if style == END else border)
+                 for advance, shape, gx, gy in glyphs_for_line:
+                     if shape:
+                         px, py = align+gx, pad+border+row*line_height+gy
+--- a/firmware/dsp-v48-native-menu/encode_full_splash.py
++++ b/firmware/dsp-v48-native-menu/encode_full_splash.py
+@@ -16,7 +16,7 @@
+ 
+ 
+ def compress(raw):
+-    """Optimal byte count for literal blocks and 256-byte-window back references."""
++    """Optimal byte count for literal blocks and 1024-byte-window back references."""
+     end = len(raw)
+     costs = [0] * (end + 1)
+     choices = [None] * end
+@@ -24,8 +24,8 @@
+         count = min(range(1, min(128, end - at) + 1), key=lambda n: n + costs[at + n])
+         best = (1 + count + costs[at + count], count, 0)
+         longest = 2
+-        limit = min(130, end - at)
+-        for distance in range(1, min(256, at) + 1):
++        limit = min(34, end - at)
++        for distance in range(1, min(1024, at) + 1):
+             source = at - distance
+             length = 0
+             while length < limit and raw[at + length] == raw[source + length]:
+@@ -44,7 +44,7 @@
+     while at < end:
+         count, distance = choices[at]
+         if distance:
+-            packed.extend((0x80 | (count - 3), distance - 1))
++            packed.extend((0x80 | ((count - 3) << 2) | ((distance - 1) >> 8), (distance - 1) & 255))
+         else:
+             packed.append(count - 1)
+             packed.extend(raw[at:at + count])
+@@ -60,9 +60,9 @@
+         token = packed[at]
+         at += 1
+         if token & 0x80:
+-            distance = packed[at] + 1
++            distance = ((token & 3) << 8) + packed[at] + 1
+             at += 1
+-            for _ in range((token & 0x7f) + 3):
++            for _ in range(((token & 0x7f) >> 2) + 3):
+                 pixels.append(pixels[-distance])
+         else:
+             count = token + 1
+@@ -106,7 +106,7 @@
+         header.append(c_array(f"splash_crop_{index}", packed))
+     if canvas != original:
+         raise SystemExit("The decoded crops and navy matte differ from the approved frame")
+-    header.append("static const struct packed_crop splash_crops[] = {")
++    header.append('static const struct packed_crop splash_crops[] __attribute__((section(".retired_dump.art"))) = {')
+     header.extend(f"    {{splash_crop_{i}, sizeof splash_crop_{i}, {x}, {y}, {w}, {h}, {w*h}}},"
+                   for i, (x, y, w, h) in enumerate(CROPS))
+     header.append("};")

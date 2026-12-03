@@ -12,6 +12,7 @@ from unicodedata import category
 from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.components.cover import CoverEntityFeature
 from homeassistant.components.fan import FanEntityFeature
+from homeassistant.components.light import ColorMode
 from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 from homeassistant.core import CoreState
@@ -23,13 +24,14 @@ from .stock import HANDHELD_KEYS
 FORMAT = "almost-universal-menu"
 MAX_PAGES = 16
 MAX_ITEMS = 8
+MAX_FAVORITES = 32
 MAX_DRAFT = 32768
 MAX_LAYOUT = 8192
 MAX_FLOW_COORDINATE = 4096
 FIELD_IDS = ("1", "2", "3", "4")
 DEVICE_KEYS = SOFT_KEYS + tuple(key for key in HANDHELD_KEYS if key not in SOFT_KEYS)
 DPAD_KEYS = ("up", "down", "left", "right", "ok")
-PRESENTATIONS = ("climate", "fan", "tv", "music")
+PRESENTATIONS = ("climate", "fan", "tv", "music", "lights", "shades", "scenes")
 ICON_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 MENU_ICONS = json.loads(Path(__file__).with_name("menu-icons.json").read_text(encoding="utf-8"))
 THEME_ROLES = ("panel", "surface", "text", "muted", "focus", "on_focus", "line", "alert")
@@ -63,12 +65,23 @@ ACTION_FEATURES = {
     "media_pause": MediaPlayerEntityFeature.PAUSE,
     "media_next": MediaPlayerEntityFeature.NEXT_TRACK,
     "media_previous": MediaPlayerEntityFeature.PREVIOUS_TRACK,
+    "media_source": MediaPlayerEntityFeature.SELECT_SOURCE,
+    "climate_preset": ClimateEntityFeature.PRESET_MODE,
+    "cover_position": CoverEntityFeature.SET_POSITION,
+    "fan_percentage": FanEntityFeature.SET_SPEED,
     "fan_on": FanEntityFeature.TURN_ON,
     "fan_off": FanEntityFeature.TURN_OFF,
     "fan_speed_up": FanEntityFeature.SET_SPEED,
     "fan_speed_down": FanEntityFeature.SET_SPEED,
 }
-REMOTE_COMMANDS = ("up", "down", "left", "right", "select", "menu", "home", "play", "pause")
+REMOTE_COMMANDS = ("up", "down", "left", "right", "select", "menu", "home", "play", "pause",
+                   "channel_up", "channel_down")
+ACTION_PARAMETERS = {
+    "media_source": ("source", "source_list"),
+    "climate_preset": ("preset_mode", "preset_modes"),
+    "fan_percentage": ("percentage", None),
+    "cover_position": ("position", None),
+}
 ACTION_SERVICES = {
     **ENTITY_ACTIONS,
     **{f"remote_{key}": ("remote", "send_command") for key in REMOTE_COMMANDS},
@@ -77,6 +90,11 @@ ACTION_SERVICES = {
     "media_on": ("media_player", "turn_on"), "media_off": ("media_player", "turn_off"),
     "media_play": ("media_player", "media_play"), "media_pause": ("media_player", "media_pause"),
     "media_next": ("media_player", "media_next_track"), "media_previous": ("media_player", "media_previous_track"),
+    "media_play_pause": ("media_player", "media_play_pause"), "media_source": ("media_player", "select_source"),
+    "climate_preset": ("climate", "set_preset_mode"), "fan_percentage": ("fan", "set_percentage"),
+    "cover_position": ("cover", "set_cover_position"),
+    "light_on": ("light", "turn_on"), "light_off": ("light", "turn_off"),
+    "light_up": ("light", "turn_on"), "light_down": ("light", "turn_on"),
     "fan_on": ("fan", "turn_on"), "fan_off": ("fan", "turn_off"),
     "fan_speed_up": ("fan", "increase_speed"), "fan_speed_down": ("fan", "decrease_speed"),
     "input_select": ("input_select", "select_option"),
@@ -110,6 +128,10 @@ ACTION_LABELS = {
     "media_on": "Turn media device on", "media_off": "Turn media device off",
     "media_play": "Play media", "media_pause": "Pause media",
     "media_next": "Next track", "media_previous": "Previous track",
+    "media_play_pause": "Play or pause", "media_source": "Select input",
+    "climate_preset": "Set climate preset", "fan_percentage": "Set fan speed",
+    "cover_position": "Set shade position", "light_on": "Turn lights on", "light_off": "Turn lights off",
+    "light_up": "Raise brightness", "light_down": "Lower brightness",
     "fan_on": "Turn fan on", "fan_off": "Turn fan off", "fan_speed_up": "Raise fan speed",
     "fan_speed_down": "Lower fan speed",
     "input_select": "Input select",
@@ -205,6 +227,10 @@ def _custom_themes(value):
 
 def _binding(value, kinds, label, *, field=False, visual=False):
     allowed = ("kind", "label", "target") if field else ("kind", "target")
+    kind = value.get("kind") if isinstance(value, dict) else None
+    parameter = ACTION_PARAMETERS.get(kind) if isinstance(kind, str) and not field else None
+    if parameter:
+        allowed += (parameter[0],)
     is_input_select = isinstance(value, dict) and value.get("kind") == "input_select" and "input_select" in kinds
     if is_input_select:
         allowed += ("primary", "alternate")
@@ -221,6 +247,15 @@ def _binding(value, kinds, label, *, field=False, visual=False):
               "kind": kind, "target": target}
     if "icon" in value:
         result["icon"] = _icon(value["icon"], label)
+    if parameter:
+        name, choices = parameter
+        option = value.get(name)
+        if choices:
+            if not isinstance(option, str) or not option or len(option) > MAX_LENGTH_STATE_STATE:
+                raise ValueError(f"{label} must select a valid {name.replace('_', ' ')}.")
+        elif type(option) is not int or not 0 <= option <= 100:
+            raise ValueError(f"{label} must set {name} from 0 to 100.")
+        result[name] = option
     if is_input_select:
         for name in ("primary", "alternate"):
             if name == "alternate" and name not in value:
@@ -236,11 +271,12 @@ def validate_entry_action(value, label):
     return _binding(value, ENTRY_ACTIONS, label)
 
 
-def _control(value, key, label, *, item=False, visual=False):
+def _control(value, key, label, *, item=False, visual=False, enhanced=False, full_width=False):
     allowed = ("label", "link", "back", "action")
-    _record(value, allowed + (("icon",) if visual else ()), label)
-    text = _label(value.get("label", ""), 16, label, required=item or key in SOFT_KEYS)
-    if len(value.keys() - {"label", "icon"}) > 1:
+    _record(value, allowed + (("icon",) if visual else ()) + (("color",) if enhanced else ()), label)
+    text = _label(value.get("label", ""), 32 if enhanced and full_width else 16, label,
+                  required=item or key in SOFT_KEYS)
+    if len(value.keys() & {"link", "back", "action"}) > 1:
         raise ValueError(f"{label} can have one behavior.")
     result = {"label": text} if text else {}
     if "link" in value:
@@ -256,6 +292,11 @@ def _control(value, key, label, *, item=False, visual=False):
         result["action"] = _binding(value["action"], ACTION_DOMAINS, label)
     if "icon" in value:
         result["icon"] = _icon(value["icon"], label)
+    if "color" in value:
+        color = value["color"]
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError(f"{label} must use a six-digit button color.")
+        result["color"] = color.lower()
     if not result:
         raise ValueError(f"{label} has no label or behavior.")
     return result
@@ -265,20 +306,22 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def _screen_items(page, title, visual):
+def _screen_items(page, title, visual, enhanced=False):
     items, next_id = page.get("items"), page.get("next_item_id")
     if not isinstance(items, list) or len(items) > MAX_ITEMS:
         raise ValueError(f"{title} supports up to {MAX_ITEMS} screen items.")
     ids, result = set(), []
     for item in items:
         allowed = ("id", "label", "link", "back", "action")
-        _record(item, allowed + (("icon",) if visual else ()), f"{title} screen item")
+        _record(item, allowed + (("icon",) if visual else ()) + (("color",) if enhanced else ()),
+                f"{title} screen item")
         id_ = item.get("id")
         if type(id_) is not int or not 1 <= id_ <= 255 or id_ in ids:
             raise ValueError(f"{title} has an invalid or duplicate screen item ID.")
         ids.add(id_)
         result.append({"id": id_, **_control({k: v for k, v in item.items() if k != "id"},
-                                            None, f"{title} screen item {id_}", item=True, visual=visual)})
+                                            None, f"{title} screen item {id_}", item=True, visual=visual,
+                                            enhanced=enhanced, full_width=page["layout"] == "list")})
     if type(next_id) is not int or not max(ids, default=0) < next_id <= 256:
         raise ValueError(f"{title} has an invalid screen item counter.")
     return result
@@ -289,6 +332,43 @@ def _page_bindings(page):
         yield {"button": key}, control, key not in DPAD_KEYS or page.get("dpad", "device") == "device"
     for item in page.get("items", ()):
         yield {"item": item["id"]}, item, page["dpad"] == "cursor"
+
+
+def _favorite_actions(draft):
+    result = {}
+    for page_id, page in draft["pages"].items():
+        for gesture, control, active in _page_bindings(page):
+            if active and "action" in control:
+                ref = gesture["button"] if "button" in gesture else f"item-{gesture['item']}"
+                result[f"{page_id}:{ref}"] = control
+    return result
+
+
+def expanded_favorites(draft):
+    """Materialize the generated Home shortcut and its signed command aliases."""
+    if not draft.get("favorites_enabled"):
+        return draft
+    pages = draft["pages"]
+    if len(pages) >= MAX_PAGES:
+        raise ValueError("Free one page slot to add Favorites to Home.")
+    home_id = str(draft["entry"])
+    home = pages[home_id]
+    if home.get("dpad") != "cursor" or home.get("layout") != "tiles":
+        raise ValueError("Use the Tiles layout and Screen cursor on Home to show Favorites.")
+    favorite_id = next(number for number in range(255, 0, -1) if str(number) not in pages)
+    occupied = {item["id"] for item in home["items"]}
+    shortcut = next(number for number in range(255, 0, -1) if number not in occupied)
+    sources = _favorite_actions(draft)
+    items = []
+    for reference in draft.get("favorites", ()):
+        if source := sources.get(reference):
+            items.append({"id": len(items) + 1, "label": source.get("label") or ACTION_LABELS[source["action"]["kind"]][:16],
+                          **{key: source[key] for key in ("action", "icon", "color") if key in source}})
+    page = {"title": "Favorites", "layout": "list", "dpad": "cursor" if items else "none",
+            "controls": {"soft_4": {"label": "Back", "back": True}}, "fields": {}, "items": items}
+    return {**draft, "pages": {**pages, home_id: {**home, "favorites_row": True,
+            "items": [*home["items"], {"id": shortcut, "label": "Favorites", "link": favorite_id}]},
+            str(favorite_id): page}}
 
 
 def describe_flow(draft):
@@ -322,6 +402,7 @@ def describe_flow(draft):
 def compose_layout(draft, flow=None):
     """Compile only reachable pages from an already validated draft."""
     if flow is None:
+        draft = expanded_favorites(draft)
         flow = describe_flow(draft)
     if any(route["reachable"] and route.get("active", True) and route["status"] != "linked"
            for route in flow["routes"]):
@@ -346,6 +427,8 @@ def compose_layout(draft, flow=None):
         else:
             projection.update(layout=page["layout"], dpad=page["dpad"], items=[])
             projection.update({key: page[key] for key in ("presentation", "icon") if key in page})
+            if page.get("favorites_row"):
+                projection["favorites_row"] = True
         if "theme" in page:
             projection["theme"] = page["theme"]
             theme_ids.add(page["theme"])
@@ -367,6 +450,8 @@ def compose_layout(draft, flow=None):
 
 
 def _layout_version(draft, reachable):
+    if draft["version"] >= 5:
+        return 5
     if draft["version"] < 4:
         return draft["version"]
     return 4 if "default_theme" in draft or any("theme" in draft["pages"][id_] for id_ in reachable) else 3
@@ -376,10 +461,12 @@ def validate_draft(draft):
     """Return a detached canonical draft after checking bounds and links."""
     version = draft.get("version") if isinstance(draft, dict) else None
     allowed = ("format", "version", "entry", "next_page_id", "pages", "flow_positions")
-    themed = version == 4
-    _record(draft, allowed + (("themes", "default_theme") if themed else ()), "Draft")
-    if draft.get("format") != FORMAT or type(version) is not int or version not in (1, 2, 3, 4):
-        raise ValueError("Choose an Almost Universal menu draft v1 through v4.")
+    enhanced = version == 5
+    themed = version in (4, 5)
+    metadata = ("favorites", "favorites_enabled", "receivers") if enhanced else ()
+    _record(draft, allowed + (("themes", "default_theme") if themed else ()) + metadata, "Draft")
+    if draft.get("format") != FORMAT or type(version) is not int or version not in (1, 2, 3, 4, 5):
+        raise ValueError("Choose an Almost Universal menu draft v1 through v5.")
     visual = version >= 3
     themes = _custom_themes(draft.get("themes", {}))
     pages = draft.get("pages")
@@ -399,7 +486,7 @@ def validate_draft(draft):
         common = ("title", "controls", "fields", "on_entry")
         options = ("mode",) if version == 1 else ("layout", "dpad", "items", "next_item_id")
         _record(page, common + options + (("presentation", "icon") if visual else ())
-                + (("theme",) if themed else ()), name)
+                + (("theme",) if themed else ()) + (("template_settings",) if enhanced else ()), name)
         title = _label(page.get("title"), 24, f"{name} title")
         if version == 1:
             mode = page.get("mode")
@@ -411,7 +498,7 @@ def validate_draft(draft):
             layout, dpad = page.get("layout"), page.get("dpad")
             if layout not in ("tiles", "list") or dpad not in ("cursor", "device", "none"):
                 raise ValueError(f"{title} has an invalid screen layout or D-pad role.")
-            config = {"layout": layout, "dpad": dpad, "items": _screen_items(page, title, visual),
+            config = {"layout": layout, "dpad": dpad, "items": _screen_items(page, title, visual, enhanced),
                       "next_item_id": page["next_item_id"]}
             keys = DEVICE_KEYS
         if "presentation" in page:
@@ -422,11 +509,28 @@ def validate_draft(draft):
             config["icon"] = _icon(page["icon"], title)
         if "theme" in page:
             config["theme"] = _theme_reference(page["theme"], themes, title)
+        if "template_settings" in page:
+            settings = _record(page["template_settings"], ("entities", "suggested", "overrides"), f"{title} template")
+            entities = settings.get("entities")
+            if not isinstance(entities, dict) or len(entities) > 12 or any(
+                    not isinstance(role, str) or not re.fullmatch(r"[a-z][a-z_0-9]*", role)
+                    or not isinstance(target, str) or not ENTITY.fullmatch(target)
+                    for role, target in entities.items()):
+                raise ValueError(f"{title} has invalid template devices.")
+            config["template_settings"] = {"entities": entities}
+            for key in ("suggested", "overrides"):
+                values = settings.get(key, [])
+                if not isinstance(values, list) or any(
+                    not isinstance(value, str) or value not in DEVICE_KEYS and not re.fullmatch(r"item-[1-9][0-9]{0,2}", value)
+                    for value in values
+                ):
+                    raise ValueError(f"{title} has invalid template keys.")
+                config["template_settings"][key] = list(dict.fromkeys(values))
         controls = _record(page.get("controls", {}), keys, f"{title} controls")
         readouts = _record(page.get("fields", {}), FIELD_IDS, f"{title} readouts")
         normalized[id_] = {
             "title": title, **config,
-            "controls": {key: _control(controls[key], key, f"{title} · {key}", visual=visual)
+            "controls": {key: _control(controls[key], key, f"{title} · {key}", visual=visual, enhanced=enhanced)
                          for key in keys if key in controls},
             "fields": {slot: _binding(readouts[slot], fields, f"{title} readout {slot}", field=True, visual=visual)
                        for slot in FIELD_IDS if slot in readouts},
@@ -438,6 +542,25 @@ def validate_draft(draft):
         result["themes"] = themes
     if "default_theme" in draft:
         result["default_theme"] = _theme_reference(draft["default_theme"], themes, "Menu default")
+    if "favorites_enabled" in draft:
+        if type(draft["favorites_enabled"]) is not bool:
+            raise ValueError("Choose whether to show Favorites on Home.")
+        result["favorites_enabled"] = draft["favorites_enabled"]
+    if "favorites" in draft:
+        references = draft["favorites"]
+        if not isinstance(references, list) or len(references) > MAX_FAVORITES or any(
+                not isinstance(reference, str) or len(reference) > 24 for reference in references):
+            raise ValueError(f"Favorites supports up to {MAX_FAVORITES} commands.")
+        sources = _favorite_actions(result)
+        result["favorites"] = [ref for ref in dict.fromkeys(references) if ref in sources]
+    if "receivers" in draft:
+        receivers = draft["receivers"]
+        if not isinstance(receivers, dict) or len(receivers) > MAX_PAGES or any(
+                not isinstance(area, str) or not re.fullmatch(r"[a-z0-9_]+", area) or not isinstance(target, str)
+                or not ENTITY.fullmatch(target) or not target.startswith("media_player.")
+                for area, target in receivers.items()):
+            raise ValueError("Choose valid room receiver assignments.")
+        result["receivers"] = receivers
     positions = _record(draft.get("flow_positions", {}), pages, "Flow positions")
     if positions:
         result["flow_positions"] = {}
@@ -456,11 +579,12 @@ def draft_schema():
         "max_pages": MAX_PAGES, "max_draft": MAX_DRAFT, "max_layout": MAX_LAYOUT, "field_ids": FIELD_IDS,
         "max_flow_coordinate": MAX_FLOW_COORDINATE,
         "device_keys": DEVICE_KEYS, "soft_keys": SOFT_KEYS,
-        "max_items": MAX_ITEMS, "dpad_keys": DPAD_KEYS,
+        "max_items": MAX_ITEMS, "max_favorites": MAX_FAVORITES, "dpad_keys": DPAD_KEYS,
         "icons": MENU_ICONS["icons"],
         "builtin_themes": BUILTIN_THEMES, "theme_roles": THEME_ROLES, "max_custom_themes": MAX_CUSTOM_THEMES,
         "actions": {kind: {"domain": ACTION_DOMAINS[kind], "label": label,
-                           "feature": int(ACTION_FEATURES.get(kind, 0))}
+                           "feature": int(ACTION_FEATURES.get(kind, 0)),
+                           **({"parameter": ACTION_PARAMETERS[kind]} if kind in ACTION_PARAMETERS else {})}
                     for kind, label in ACTION_LABELS.items()},
         "entry_actions": tuple(ENTRY_ACTIONS),
         "fields": {kind: {"domain": domain, "label": label} for kind, (domain, label) in FIELD_TYPES.items()},
@@ -541,6 +665,9 @@ def plan_action(action, state, fallback_unit):
         feature = FanEntityFeature.TURN_OFF if state.state == "on" else FanEntityFeature.TURN_ON
     if feature is not None and not _supported(state, feature):
         return {**result, "status": "unsupported", "message": "Entity does not support this action."}
+    if kind == "media_play_pause" and not all(_supported(state, flag) for flag in
+                                               (MediaPlayerEntityFeature.PLAY, MediaPlayerEntityFeature.PAUSE)):
+        return {**result, "status": "unsupported", "message": "Player must support Play and Pause."}
     if kind not in TEMPERATURE_ACTIONS:
         if kind in ("volume_up", "volume_down", "fan_speed_up", "fan_speed_down"):
             attribute, maximum = ("volume_level", 1) if kind.startswith("volume") else ("percentage", 100)
@@ -566,6 +693,18 @@ def plan_action(action, state, fallback_unit):
                     or alternate is not None and alternate not in options):
                 return {**result, "status": "unsupported", "message": "A saved option is unavailable. Select a current option."}
             data = {"option": alternate if state.state == primary and alternate is not None else primary}
+        elif kind in ACTION_PARAMETERS:
+            name, choices = ACTION_PARAMETERS[kind]
+            if choices:
+                supported = state.attributes.get(choices)
+                if not isinstance(supported, (list, tuple)) or action[name] not in supported:
+                    return {**result, "status": "unsupported", "message": "The saved option is unavailable."}
+            data = {name: action[name]}
+        elif kind in ("light_up", "light_down"):
+            modes = state.attributes.get("supported_color_modes") or ()
+            if not any(mode not in (ColorMode.ONOFF, ColorMode.UNKNOWN) for mode in modes):
+                return {**result, "status": "unsupported", "message": "Light does not support brightness."}
+            data = {"brightness_step_pct": 10 if kind == "light_up" else -10}
         return {**result, "status": "preview", "service": f"{domain}.{service}", "data": data,
                 "message": "Simulated press. No action was sent."}
     attrs = state.attributes
@@ -591,6 +730,7 @@ def plan_action(action, state, fallback_unit):
 
 
 def draft_page(draft, page_id):
+    draft = expanded_favorites(draft)
     if type(page_id) is not int or str(page_id) not in draft["pages"]:
         raise ValueError("Choose an existing draft page.")
     return draft["pages"][str(page_id)]
@@ -780,6 +920,8 @@ def compile_summary(draft):
     flow = describe_flow(draft)
     version = _layout_version(draft, map(str, flow["reachable"]))
     try:
+        draft = expanded_favorites(draft)
+        flow = describe_flow(draft)
         layout = compose_layout(draft, flow)
     except ValueError as error:
         return {**flow, "layout_version": version, "bytes": None,

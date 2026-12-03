@@ -16,17 +16,19 @@ from homeassistant.components.cover import CoverEntityFeature
 from homeassistant.components.fan import FanEntityFeature
 from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Context, HomeAssistant
+from homeassistant.core import Context, HomeAssistant, State
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.storage import Store
 from voluptuous import Invalid
 
 import custom_components.ununiversal_remote as integration
+from custom_components.ununiversal_remote.authored_actions import authored_actions
 from custom_components.ununiversal_remote.menu import DOMAIN, SAMPLE_MENU
 from custom_components.ununiversal_remote.menu_draft import (
     BUILTIN_THEMES, DEFAULT_DRAFT, MAX_LAYOUT, DraftStore, compile_summary, compose_layout, plan_action,
     preview_draft, validate_draft,
 )
+from custom_components.ununiversal_remote.page_templates import template_page
 from custom_components.ununiversal_remote.stock import HANDHELD_SAMPLE, STOCK_HANDHELD_MODE
 
 
@@ -48,6 +50,38 @@ def item_draft():
 
 
 class DraftValidation(unittest.TestCase):
+    def test_physical_music_and_favorites_share_the_same_signed_commands(self):
+        media = MediaPlayerEntityFeature
+        player = State("media_player.room", "playing", {"supported_features":
+            media.PLAY | media.PAUSE | media.NEXT_TRACK | media.PREVIOUS_TRACK | media.VOLUME_STEP | media.VOLUME_MUTE})
+        page = template_page("music", {"player": player.entity_id}, lambda _: player, physical=True)
+        self.assertEqual({key: page["controls"][key]["action"]["kind"] for key in
+                          ("left", "right", "ok", "volume_up", "mute")},
+                         {"left": "media_previous", "right": "media_next", "ok": "media_play_pause",
+                          "volume_up": "volume_up", "mute": "mute_toggle"})
+        self.assertEqual(page["fields"], {})
+        page["controls"]["ok"]["color"] = "#348AD4"
+        draft = item_draft()
+        draft["version"] = 5
+        draft["pages"]["2"] = page
+        draft["pages"]["1"].update(dpad="cursor", controls={}, next_item_id=5, items=[
+            {"id": 1, "label": "Music", "link": 2}, {"id": 2, "label": "Lights", "link": 3},
+            {"id": 3, "label": "Temp", "link": 4}, {"id": 4, "label": "Other"},
+        ])
+        draft["favorites_enabled"] = True
+        draft["favorites"] = ["2:ok", "2:left", "2:right", "2:volume_up", "2:mute", "2:none"]
+        saved = validate_draft(draft)
+        flow, layout = compile_summary(saved)
+        package = json.loads(layout)
+        self.assertEqual(len(package["pages"]["1"]["items"]), 5)
+        favorites = package["pages"]["255"]
+        self.assertEqual((favorites["layout"], len(favorites["items"])), ("list", 5))
+        self.assertEqual(favorites["items"][0]["color"], "#348ad4")
+        actions = authored_actions(saved, flow["reachable"])
+        self.assertEqual(actions[(0x11, 255, 1)], actions[(0x12, 2, 11)])
+        self.assertEqual(actions[(0x11, 255, 5)], actions[(0x12, 2, 15)])
+        self.assertNotIn(player.entity_id.encode(), layout)
+
     def test_themes_compile_only_referenced_palettes_and_leave_legacy_bytes_exact(self):
         draft = item_draft()
         draft["version"] = 3

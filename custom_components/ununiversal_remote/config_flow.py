@@ -24,16 +24,16 @@ class RemoteConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input=None):
         """Add the integration and use its configured remote ID."""
-        self._async_abort_entries_match()
         errors = {}
         if user_input is not None:
             remote_id = user_input["remote_id"].strip()
             if IDENTIFIER.fullmatch(remote_id):
+                self._async_abort_entries_match({"remote_id": remote_id})
                 data = {"remote_id": remote_id, "ble_mode": STOCK_HANDHELD_MODE}
                 if target := user_input.get("switch_entity"):
                     data["switch_entity"] = target
                 return self.async_create_entry(
-                    title="Almost Universal", data=data,
+                    title=remote_id.replace("_", " ").title(), data=data,
                 )
             errors["remote_id"] = "invalid_remote_id"
         return self.async_show_form(
@@ -62,6 +62,12 @@ class RemoteOptions(OptionsFlowWithReload):
                     errors["ble_address"] = "invalid_address"
                 if (address or manufacturer) and not MANUFACTURER_ID.fullmatch(manufacturer):
                     errors["stock_manufacturer_id"] = "invalid_manufacturer_id"
+            if address and any(
+                entry.entry_id != self.config_entry.entry_id and
+                (entry.options.get("ble_address", entry.data.get("ble_address")) or "").upper() == address
+                for entry in self.hass.config_entries.async_entries(DOMAIN)
+            ):
+                errors["ble_address"] = "address_in_use"
             if not errors:
                 return self.async_create_entry(data={
                     **self.config_entry.options,

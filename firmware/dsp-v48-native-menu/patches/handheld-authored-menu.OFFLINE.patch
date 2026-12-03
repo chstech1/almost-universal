@@ -1,0 +1,1242 @@
+--- a/firmware/dsp-v48-native-menu/build.py
++++ b/firmware/dsp-v48-native-menu/build.py
+@@ -1,6 +1,7 @@
+-"""Build the offline Activities header against the exact Office-controls DSP."""
++"""Build an offline authored menu against the exact compact Activities header."""
+ 
+ import argparse
++import json
+ import re
+ from hashlib import sha256
+ from pathlib import Path
+@@ -10,6 +11,7 @@
+ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+ from zlib import crc32
+ 
++from authored import compile_package
+ from encode_full_splash import prepare
+ 
+ 
+@@ -33,6 +35,9 @@
+ 
+ OFFICE_ZIP_SHA = "b887ffddbef82a7ff78b23ee867b2424d2ce530754de32ffa82d76d3d9d3263c"
+ OFFICE_DSP_SHA = "a114b96b245cd891562b7a6fb0956d62cedeb2231722ad3a7bfc270636517293"
++
++HEADER_ZIP_SHA = "0ab181911b1982c0b8791ef1518977f652a67fade37f2f41bbd2923d38a4fbe2"
++HEADER_DSP_SHA = "8844d43533a77ed06f219ce1c927d9492fda9b3181917300197e248e6e99fcd6"
+ 
+ SLOTS = {
+     "retired_audio": (0x271A4, 0x27405),
+@@ -184,7 +189,7 @@
+     candidate[offset:offset + 3] = instruction.to_bytes(3, "little")
+ 
+ 
+-def build(prefix, work, stock, reference, working, office):
++def build(prefix, work, stock, reference, working, office, header):
+     verify_retirements(stock, reference)
+     compile_c(prefix, work, "handheld")
+     symbols = link(prefix, work)
+@@ -213,7 +218,7 @@
+         run([f"{prefix}-objcopy", "-O", "binary", "-j", f".{section}", "menu.elf", payload],
+             cwd=work, check=True)
+         content = (redirect if section == "extension" else b"") + payload.read_bytes()
+-        require(len(content) <= end - start, f"{section} exceeds its retired interval")
++        require(len(content) <= end - start, f"{section} needs {len(content)} bytes in its {end - start}-byte interval")
+         candidate[start:end] = content.ljust(end - start, b"\xff")
+         changed.append(range(start, end))
+         print(f"{section:14} {end - start:4} bytes, {len(content):4} used, {end - start - len(content):4} free",
+@@ -237,12 +242,12 @@
+     office_changes = [range(start, end) for start, end in regions.values()]
+     office_changes.extend(range(offset, offset + 3) for offset in (SET_TEXT_CALL, REPORT_CALL, FRESH_CALL, BATTERY_CALL))
+     office_changes.extend(range(slot, slot + 4) for slot, _, _, _, _ in RETIRED_PAGES.values())
+-    for name, baseline in (("Working stock operations", working), ("Office", office)):
++    for name, baseline in (("Working stock operations", working), ("Office", office), ("Activities header", header)):
+         require(len(baseline) == len(candidate) and
+                 all(old == new or any(i in region for region in office_changes)
+                     for i, (old, new) in enumerate(zip(baseline, candidate))),
+                 f"Unexpected difference outside the approved {name} diff")
+-    print("Office-image diff verified. No widened flash span or newly retired stock region.")
++    print("Compact Activities header diff verified. No widened flash span or newly retired stock region.")
+     return candidate, symbols
+ 
+ 
+@@ -307,15 +312,14 @@
+     ]
+     test_symbols = link(prefix, work, sections)
+     for name in ("native_menu_create", "handheld_report", "splash_first_press", "factory_compact",
+-                 "audio_notice", "fan_notice", "climate_render_value", "unpack_splash",
++                 "audio_notice", "fan_notice", "unpack_splash",
+                  "activities_battery_status"):
+         require(test_symbols[name] - SIM == symbols[name] - BASE, f"Fixture changed address of {name}")
+     status = run(["qemu-system-xtensa", "-M", "sim", "-cpu", "de212", "-m", "16M", "-display", "none",
+                   "-monitor", "none", "-serial", "none", "-semihosting",
+                   "-device", "loader,file=menu.elf,cpu-num=0"], cwd=work, timeout=10)
+     require(not status.returncode, f"Xtensa fixture stopped with assertion code {status.returncode}")
+-    print("Xtensa fixture passed: compact Activities layout and stock battery call-through,"
+-          " exact indexed splash, stock flush, Office and TV action packets, and Climate readout")
++    print("Xtensa fixture passed: authored navigation, action isolation, stock battery, exact splash and panel flush")
+ 
+ 
+ def load(path, zip_hash, dsp_hash, *, only_dsp=False):
+@@ -334,9 +338,13 @@
+     parser.add_argument("stock_v48", type=Path)
+     parser.add_argument("working_stock_ops", type=Path)
+     parser.add_argument("office_baseline", type=Path)
++    parser.add_argument("header_baseline", type=Path)
+     parser.add_argument("approved_png", type=Path)
+     parser.add_argument("--tool-prefix", default="xtensa-esp32-elf")
+     parser.add_argument("--output", type=Path, help="optional new .OFFLINE.zip after successful QEMU")
++    parser.add_argument("--device-package", type=Path, required=True)
++    parser.add_argument("--package-sha256", required=True)
++    parser.add_argument("--coverage", type=Path)
+     args = parser.parse_args()
+     if args.output:
+         require(args.output.name.endswith(".OFFLINE.zip"), "Use a new .OFFLINE.zip output path")
+@@ -345,13 +353,19 @@
+     reference = load(args.color_baseline, COLOR_ZIP_SHA, COLOR_DSP_SHA, only_dsp=True)
+     working = load(args.working_stock_ops, WORKING_ZIP_SHA, WORKING_DSP_SHA, only_dsp=True)
+     office = load(args.office_baseline, OFFICE_ZIP_SHA, OFFICE_DSP_SHA, only_dsp=True)
+-    with TemporaryDirectory(prefix="full-splash-proof-") as directory:
++    header = load(args.header_baseline, HEADER_ZIP_SHA, HEADER_DSP_SHA, only_dsp=True)
++    with TemporaryDirectory(prefix="authored-menu-proof-") as directory:
+         work = Path(directory)
++        coverage = compile_package(args.device_package.read_bytes(), args.package_sha256, stock, work)
+         prepare(args.approved_png, work)
+-        candidate, symbols = build(prefix, work, stock, reference, working, office)
++        candidate, symbols = build(prefix, work, stock, reference, working, office, header)
+         run([f"{prefix}-size", "-A", "handheld.o"], cwd=work, check=True)
+         print((work / "handheld.su").read_text(), flush=True)
+         smoke(prefix, work, candidate, symbols)
++    if args.coverage:
++        with args.coverage.open("x") as report:
++            json.dump(coverage, report, indent=2)
++            report.write("\n")
+     print(f"DSP.bin {len(candidate)} bytes, SHA-256 {sha256(candidate).hexdigest()}, "
+           f"FreqChip CRC {crc32(candidate, 0xffffffff):08x}")
+     if args.output:
+--- a/firmware/dsp-v48-native-menu/handheld.c
++++ b/firmware/dsp-v48-native-menu/handheld.c
+@@ -2,48 +2,19 @@
+ #include "splash.h"
+ #include <stdbool.h>
+ 
+-enum control { A = 1, C = 3, D = 4, LEFT = 7, RIGHT, UP, DOWN, OK, BACK };
+-
+-enum view {
+-    ACTIVITIES, ROOM, SCENES, LIGHTS, CLIMATE, BLINDS, TV, COVERS, CURTAINS, FAN,
++enum control { D = 4, LEFT = 7, RIGHT, UP, DOWN, OK, BACK };
++
++enum { ENTRY_VIEW = 0, LOCAL_BACK = 255, STOCK_POWER_KEYS = 0x4050 };
++
++struct screen {
++    const char *title, *readouts;
++    const char *tiles[4], *captions[4];
++    uint8_t destinations[4], soft[4];
++    uint8_t hard_back, count, cursor, parent, parent_focus;
++    uint8_t has_actions;
+ };
+ 
+-enum { STOCK_POWER_KEYS = 0x4050 };
+-static const uint8_t wire_screen[] = {
+-    [TV] = 3, [LIGHTS] = 5, [BLINDS] = 6, [CURTAINS] = 7, [FAN] = 8,
+-};
+-
+-static const char *const tv_captions[] = {"A\nInput", "B\nGuide", "C\nMenu", "D\nBack"};
+-static const char *const toggle_captions[] = {"A\nToggle", NULL, NULL, "D\nBack"};
+-static const char *const cover_captions[] = {"A\nOpen", "B\nClose", "C\nStop", "D\nBack"};
+-
+-struct screen {
+-    const char *title;
+-    uint8_t first_tile;
+-    uint8_t count;
+-    uint8_t parent;
+-    uint8_t parent_focus;
+-};
+-
+-static const char *const tiles[] = {
+-    "Watch TV", "Room\ncontrols", "Scenes",
+-    "Lights", "Climate", "Covers", "\xef\x80\x93\nFan",
+-    "Movie night", "Evening",
+-    "Blinds", "Curtains",
+-};
+-
+-static const struct screen screens[] = {
+-    [ACTIVITIES] = {"Activities", 0, 3, ACTIVITIES, 0},
+-    [ROOM] = {"Room controls", 3, 4, ACTIVITIES, 1},
+-    [SCENES] = {"Scenes", 7, 2, ACTIVITIES, 2},
+-    [LIGHTS] = {"Lights", 0, 0, ROOM, 0},
+-    [CLIMATE] = {"Climate", 0, 0, ROOM, 1},
+-    [BLINDS] = {"Blinds", 0, 0, COVERS, 0},
+-    [TV] = {"Watch TV", 0, 0, ACTIVITIES, 0},
+-    [COVERS] = {"Covers", 9, 2, ROOM, 2},
+-    [CURTAINS] = {"Curtains", 0, 0, COVERS, 1},
+-    [FAN] = {"Fan", 0, 0, ROOM, 3},
+-};
++#include "authored_menu.inc"
+ 
+ struct input_report {
+     uint32_t buttons;
+@@ -54,7 +25,6 @@
+ 
+ _Static_assert(offsetof(struct input_report, timestamp) == 6, "stock timestamp offset");
+ extern void stock_normalize(const struct input_report *report);
+-extern void stock_ipc_send(unsigned tag, const uint8_t *payload, unsigned length);
+ extern const char *stock_active_page(void);
+ extern const char stock_nodev_name[];
+ extern void *stock_page_manager;
+@@ -84,29 +54,15 @@
+     FOCUS_TEXT = NATIVE_RGB565(0x1922), PRIMARY = NATIVE_RGB565(0xf79d),
+     SECONDARY = NATIVE_RGB565(0xadb5),
+     TITLE_CHILD = 2, MODE_CHILD, FEEDBACK_CHILD, FIRST_SLOT_CHILD,
+-    NOTE_CHILD = FIRST_SLOT_CHILD + 4, BODY_CHILD, FIRST_MARK_CHILD, SPLASH_CHILD = NOTE_CHILD,
++    READOUT_CHILD = FIRST_SLOT_CHILD + 4, FIRST_FOOTER_CHILD, SPLASH_CHILD = READOUT_CHILD,
+     SPLASH_VISIBLE = 1, SPLASH_SHOWN = 2, IMAGE_DELETE = 0x21,
+     SPLASH_NAVY = NATIVE_RGB565(0x08a5),
+     BATTERY_LOW = NATIVE_RGB565(0xfe93),
+ };
+ 
+-#ifdef HANDHELD_POLISH
+-enum {
+-    TILE = NATIVE_RGB565(0x1903), TITLE_Y = 45, TITLE_HEIGHT = 32, MODE_Y = 79,
+-    GRID_Y = 104, TILE_HEIGHT = 61, ROW_PITCH = 67, TILE_PAD_TOP = 22, TILE_RADIUS = 5,
+-    CAPTION_INSET = 1, CAPTION_WIDTH = 58,
+-    ACTIVITIES_TOP = 14, ACTIVITIES_MODE = 50, ACTIVITIES_GRID = 78,
+-};
++enum { TILE = NATIVE_RGB565(0x1903), TILE_RADIUS = 5 };
++
+ extern const uint8_t stock_compact_font[];
+-#else
+-enum {
+-    TILE = NATIVE_RGB565(0x2144), TITLE_Y = 36, TITLE_HEIGHT = 26, MODE_Y = 64,
+-    GRID_Y = 89, TILE_HEIGHT = 54, ROW_PITCH = 60, TILE_PAD_TOP = 8, TILE_RADIUS = 7,
+-    CAPTION_INSET = 0, CAPTION_WIDTH = 60,
+-};
+-#endif
+-
+-extern const uint8_t stock_menu_font[];
+ extern struct stock_label *stock_label_create(void *parent);
+ extern void stock_set_position(void *object, int x, int y);
+ extern void stock_set_size(void *object, int width, int height);
+@@ -117,7 +73,6 @@
+ extern void stock_text_color(void *object, uint16_t rgb565, unsigned selector);
+ extern void stock_text_font(void *object, const void *font, unsigned selector);
+ extern void stock_text_align(void *object, unsigned alignment, unsigned selector);
+-extern void stock_pad_left(void *object, int padding, unsigned selector);
+ extern void stock_pad_top(void *object, int padding, unsigned selector);
+ extern void stock_radius(void *object, int radius, unsigned selector);
+ extern void *stock_image_create(void *parent);
+@@ -149,7 +104,6 @@
+ };
+ 
+ #include "splash_packed.inc"
+-#include "proof_marks.inc"
+ 
+ enum { SPLASH_CROPS = sizeof splash_crops / sizeof splash_crops[0] };
+ 
+@@ -167,7 +121,6 @@
+     return stock_nodev.root && stock_nodev.container &&
+            stock_page_manager && stock_active_page() == stock_nodev_name;
+ }
+-
+ 
+ static void place(struct stock_label *label, const char *text, int x, int y,
+                   int width, int height)
+@@ -221,131 +174,56 @@
+     if (icon == handheld_state.battery_icon)
+         return;
+     handheld_state.battery_icon = icon;
+-    if (handheld_state.startup == SPLASH_SHOWN && handheld_state.view == ACTIVITIES && nodev_active()) {
++    if (handheld_state.startup == SPLASH_SHOWN && nodev_active()) {
+         struct stock_label *label = stock_get_child(stock_nodev.container, FEEDBACK_CHILD);
+         if (label)
+             draw_battery(label);
+     }
+ }
+ 
+-__attribute__((noinline, section(".retired_fan")))
+-static void draw_decoration(void *container, unsigned view)
+-{
+-    struct stock_label *note = stock_get_child(container, NOTE_CHILD);
+-    struct stock_label *body = stock_get_child(container, BODY_CHILD);
+-    if (note && view == TV)
+-        place(note, "TV controls", 14, 106, 212, 73);
+-    else if (note)
+-        stock_add_flag(note, HIDDEN);
+-    if (body && view == TV)
+-        place(body, "Direction pad,\nchannel & volume", 26, 141, 152, 36);
+-    else if (body)
+-        stock_add_flag(body, HIDDEN);
+-
+-    for (unsigned i = 0; i < 3; ++i) {
+-        void *image = stock_get_child(container, FIRST_MARK_CHILD + i);
+-        if (!image)
+-            break;
+-        if ((view <= SCENES || view == COVERS) && i < screens[view].count) {
+-            unsigned shape = view == COVERS ? 5 : 3 * view + i;
+-            unsigned mark = 2 * shape + (i == handheld_state.focus);
+-            stock_image_set_source(image, &marks[mark]);
+-            int y = view == ACTIVITIES ? (i < 2 ? 86 : 160) : (i < 2 ? 112 : 179);
+-            stock_set_position(image, 23 + (i % 2) * 109, y);
+-        } else if (view == TV && i == 0) {
+-            stock_image_set_source(image, &marks[TV_MARK]);
+-            stock_set_position(image, 189, 130);
+-        } else {
+-            stock_add_flag(image, HIDDEN);
+-            continue;
+-        }
+-        stock_clear_flag(image, HIDDEN);
+-    }
+-}
+-
+ static void draw(struct stock_label *label)
+ {
+     void *container = stock_nodev.container;
++    const struct screen *screen = &screens[handheld_state.view];
+     struct stock_label *title = stock_get_child(container, TITLE_CHILD);
+     struct stock_label *mode = stock_get_child(container, MODE_CHILD);
+-    struct stock_label *feedback = stock_get_child(container, FEEDBACK_CHILD);
+-    if (!title || !mode || !feedback) {
+-        stock_set_text(label, screens[handheld_state.view].title);
+-        return;
+-    }
+-
+-    unsigned view = handheld_state.view;
+-    const struct screen *screen = &screens[view];
+-    bool tv = view == TV;
+-    bool device = wire_screen[view] != 0;
+-    bool activities = view == ACTIVITIES;
+-    place(title, screen->title, 14, activities ? ACTIVITIES_TOP : TITLE_Y,
+-          activities ? 174 : 212, TITLE_HEIGHT);
+-    place(mode, tv ? "TV mode" : device ? "Device mode" : "Menu mode",
+-          14, activities ? ACTIVITIES_MODE : MODE_Y, 212, 22);
+-    if (!activities) {
+-        stock_text_align(feedback, LEFT_ALIGN, MAIN);
+-        stock_text_color(feedback, SECONDARY, MAIN);
+-    }
+-    bool climate = view == CLIMATE;
+-    if (tv)
+-        place(feedback, "Hard Back and Home\nstay in TV mode", 14, 189, 212, 36);
+-    else if (climate)
+-        place(feedback, "No reading yet", 14, 159, 212, 21);
+-    else if (view == SCENES)
+-        place(feedback, "Set up in Home Assistant", 14, 253, 212, 21);
+-    else if (activities)
+-        draw_battery(feedback);
++    struct stock_label *battery = stock_get_child(container, FEEDBACK_CHILD);
++    struct stock_label *readouts = stock_get_child(container, READOUT_CHILD);
++    if (!title || !mode || !battery) {
++        stock_set_text(label, screen->title);
++        return;
++    }
++    place(title, screen->title, 14, 22, 174, 18);
++    if (screen->has_actions)
++        place(mode, "Actions unavailable", 14, 50, 212, 20);
+     else
+-        stock_add_flag(feedback, HIDDEN);
+-
+-    const char *const *captions = tv ? tv_captions :
+-                                  (view == LIGHTS || view == FAN ? toggle_captions : cover_captions);
++        stock_add_flag(mode, HIDDEN);
++    draw_battery(battery);
++    if (readouts) {
++        if (screen->readouts)
++            place(readouts, screen->readouts, 14, screen->count ? 209 : 83, 212, 64);
++        else
++            stock_add_flag(readouts, HIDDEN);
++    }
+     for (unsigned i = 0; i < 4; ++i) {
+-        struct stock_label *slot = stock_get_child(container, FIRST_SLOT_CHILD + i);
+-        if (!slot)
+-            break;
+-        if (device ? !captions[i] : i >= (climate ? 2 : screen->count)) {
+-            stock_add_flag(slot, HIDDEN);
+-            continue;
+-        }
+-        bool focused = !climate && !device && i == handheld_state.focus;
+-        bool artwork = view <= SCENES || view == COVERS;
+-        stock_text_align(slot, climate || artwork ? LEFT_ALIGN : CENTER_ALIGN, MAIN);
+-        stock_bg_color(slot, climate ? PANEL : focused ? FOCUS : TILE, MAIN);
+-        stock_text_color(slot, climate && !i ? SECONDARY : focused ? FOCUS_TEXT : PRIMARY, MAIN);
+-        stock_pad_left(slot, artwork ? 9 : 0, MAIN);
+-        stock_pad_top(slot, climate ? 0 : device ? 7 : i == 3 ? 11 : 28, MAIN);
+-        stock_radius(slot, device || climate ? 0 : TILE_RADIUS, MAIN);
+-        if (climate)
+-            place(slot, i ? "--" : "Current temperature", 14, i ? 132 : 105, 212, 20);
+-        else if (device)
+-            place(slot, captions[i], 60 * i + CAPTION_INSET, 274, CAPTION_WIDTH, 46);
+-        else
+-            place(slot, tiles[screen->first_tile + i], 14 + (i % 2) * 109,
+-                  activities ? ACTIVITIES_GRID + (i < 2 ? 0 : 74) :
+-                               GRID_Y + (i < 2 ? 0 : ROW_PITCH),
+-                  103, activities && i < 2 ? 68 : TILE_HEIGHT);
+-    }
+-    draw_decoration(container, view);
+-}
+-
+-/* Called only after the upstream state decoder has validated and formatted the value. */
+-void climate_render_value(const char *reading, bool stale)
+-{
+-    if (!nodev_active() || handheld_state.view != CLIMATE)
+-        return;
+-    void *container = stock_nodev.container;
+-    struct stock_label *value = stock_get_child(container, FIRST_SLOT_CHILD + 1);
+-    struct stock_label *feedback = stock_get_child(container, FEEDBACK_CHILD);
+-    if (value && feedback) {
+-        if (!reading) {
+-            stock_set_text(value, "--");
+-            stock_set_text(feedback, "No reading yet");
+-            return;
+-        }
+-        stock_set_text(value, reading);
+-        stock_set_text(feedback, stale ? "Last known" : "");
++        struct stock_label *tile = stock_get_child(container, FIRST_SLOT_CHILD + i);
++        struct stock_label *footer = stock_get_child(container, FIRST_FOOTER_CHILD + i);
++        if (tile) {
++            if (i < screen->count) {
++                bool focused = screen->cursor && i == handheld_state.focus;
++                stock_bg_color(tile, focused ? FOCUS : TILE, MAIN);
++                stock_text_color(tile, focused ? FOCUS_TEXT : PRIMARY, MAIN);
++                place(tile, screen->tiles[i], i & 1 ? 123 : 14, i & 2 ? 145 : 78, 103, 58);
++            } else {
++                stock_add_flag(tile, HIDDEN);
++            }
++        }
++        if (footer) {
++            if (screen->captions[i])
++                place(footer, screen->captions[i], ((i << 4) - i) * 4 + 1, 274, 58, 46);
++            else
++                stock_add_flag(footer, HIDDEN);
++        }
+     }
+ }
+ 
+@@ -402,30 +280,19 @@
+ 
+ static void add_decoration(void *container)
+ {
+-    struct stock_label *note = stock_label_create(container);
+-    if (!note)
+-        return;
+-    stock_text_font(note, stock_compact_font, MAIN);
+-    stock_text_color(note, PRIMARY, MAIN);
+-    stock_bg_color(note, NATIVE_RGB565(0x2144), MAIN);
+-    stock_bg_opacity(note, 255, MAIN);
+-    stock_text_align(note, LEFT_ALIGN, MAIN);
+-    stock_pad_top(note, 12, MAIN);
+-    stock_pad_left(note, 12, MAIN);
+-    stock_radius(note, 4, MAIN);
+-    stock_add_flag(note, HIDDEN);
+-    struct stock_label *body = stock_label_create(container);
+-    if (!body)
+-        return;
+-    stock_text_font(body, stock_compact_font, MAIN);
+-    stock_text_color(body, SECONDARY, MAIN);
+-    stock_text_align(body, LEFT_ALIGN, MAIN);
+-    stock_add_flag(body, HIDDEN);
+-    for (unsigned i = 0; i < 3; ++i) {
+-        void *image = stock_image_create(container);
+-        if (!image)
++    for (unsigned i = 0; i < 5; ++i) {
++        struct stock_label *child = stock_label_create(container);
++        if (!child)
+             return;
+-        stock_add_flag(image, HIDDEN);
++        stock_text_font(child, stock_compact_font, MAIN);
++        stock_text_color(child, SECONDARY, MAIN);
++        stock_text_align(child, i == 0 ? LEFT_ALIGN : CENTER_ALIGN, MAIN);
++        if (i) {
++            stock_bg_color(child, TILE, MAIN);
++            stock_bg_opacity(child, 255, MAIN);
++            stock_pad_top(child, 6, MAIN);
++        }
++        stock_add_flag(child, HIDDEN);
+     }
+ }
+ 
+@@ -608,16 +475,14 @@
+             return;
+         }
+         stock_add_flag(child, HIDDEN);
+-#ifdef HANDHELD_POLISH
+-        /* The default stock face fits captions, wrapped tiles and the setup line. */
+-        stock_text_font(child, i == TITLE_CHILD ? stock_menu_font : stock_compact_font, MAIN);
+-#else
+-        stock_text_font(child, stock_menu_font, MAIN);
+-#endif
++        stock_text_font(child, stock_compact_font, MAIN);
+         stock_text_color(child, i == TITLE_CHILD ? PRIMARY : SECONDARY, MAIN);
+         stock_text_align(child, i < FIRST_SLOT_CHILD ? LEFT_ALIGN : CENTER_ALIGN, MAIN);
+-        if (i >= FIRST_SLOT_CHILD)
++        if (i >= FIRST_SLOT_CHILD) {
+             stock_bg_opacity(child, 255, MAIN);
++            stock_pad_top(child, 13, MAIN);
++            stock_radius(child, TILE_RADIUS, MAIN);
++        }
+     }
+ 
+     void *icon = stock_get_child(container, 0);
+@@ -629,52 +494,25 @@
+     add_decoration(container);
+     show_menu(label);
+ }
+-#else
+-static char *copy_text(char *dest, const char *text)
+-{
+-    while (*text)
+-        *dest++ = *text++;
+-    return dest;
+-}
+-
+-static void draw(struct stock_label *label)
+-{
+-    if (handheld_state.view == TV) {
+-        stock_set_text(label, "Watch TV\nTV mode\n\nA Input   B Guide\nC Menu   D Back");
+-        return;
+-    }
+-
+-    const struct screen *screen = &screens[handheld_state.view];
+-    char text[112];
+-    char *next = copy_text(text, screen->title);
+-    next = copy_text(next, "\nMenu mode\n\n");
+-    for (unsigned i = 0; i < screen->count; ++i) {
+-        if (i)
+-            next = copy_text(next, i & 1 ? "    " : "\n");
+-        *next++ = i == handheld_state.focus ? '>' : ' ';
+-        next = copy_text(next, tiles[screen->first_tile + i]);
+-    }
+-    if (handheld_state.view >= SCENES)
+-        next = copy_text(next, "\n\nSet up in Home Assistant");
+-    *next = '\0';
+-    stock_set_text(label, text);
+-}
+-
+-void native_menu_create(struct stock_label *label, const char *stock_caption)
+-{
+-    if (label && label->class_pointer == stock_label_class)
+-        draw(label);
+-    else if (label)
+-        stock_set_text(label, stock_caption);
+-}
+ #endif
+ 
+-static void open_view(struct stock_label *label, unsigned view, unsigned focus)
+-{
+-    handheld_state.view = view;
+-    handheld_state.focus = focus;
+-    /* The stock bus does not forward a reliable key release to the DSP. */
+-    handheld_state.transition_key = view == TV ? OK : 0;
++static void open_view(struct stock_label *label, const struct screen *screen,
++                      unsigned destination, unsigned key)
++{
++    if (destination == LOCAL_BACK) {
++        if (handheld_state.view == ENTRY_VIEW)
++            return;
++        handheld_state.view = screen->parent;
++        handheld_state.focus = screen->parent_focus;
++    } else if (destination) {
++        handheld_state.view = destination - 1;
++        handheld_state.focus = 0;
++    } else {
++        return;
++    }
++    /* This bus does not forward a reliable key release. Block the same transition
++       key until another eligible press so a held key cannot skip a page. */
++    handheld_state.transition_key = key;
+     draw(label);
+ }
+ 
+@@ -696,16 +534,6 @@
+     }
+ }
+ 
+-static __attribute__((noinline)) void send_press(unsigned screen, unsigned control,
+-                                               const uint8_t timestamp[4])
+-{
+-    uint8_t payload[0x302] __attribute__((aligned(4))) = {
+-        11, 0, 0x7e, 'U', 'R', 1, 1, screen, control,
+-        timestamp[0], timestamp[1], timestamp[2], timestamp[3]
+-    };
+-    stock_ipc_send(19, payload, sizeof payload);
+-}
+-
+ void handheld_report(const struct input_report *report)
+ {
+     /* Keep stock ON, OFF and KATA behavior, including combinations with these keys. */
+@@ -727,20 +555,13 @@
+     unsigned view = handheld_state.view;
+     const struct screen *screen = &screens[view];
+     handheld_state.transition_key = 0;
+-    unsigned source = wire_screen[view];
+-    if (source) {
+-        if (key == D || (view != TV && key == BACK))
+-            open_view(label, screen->parent, screen->parent_focus);
+-        else if (view == TV || key <= (view == LIGHTS || view == FAN ? A : C))
+-            send_press(source, key, report->timestamp);
+-    } else if (key == BACK && view != ACTIVITIES) {
+-        open_view(label, screen->parent, screen->parent_focus);
+-    } else if (key == OK) {
+-        static const uint8_t destinations[] = {TV, ROOM, SCENES, LIGHTS, CLIMATE, COVERS, FAN,
+-                                                0, 0, BLINDS, CURTAINS};
+-        if (view == ACTIVITIES || view == ROOM || view == COVERS)
+-            open_view(label, destinations[screen->first_tile + handheld_state.focus], 0);
+-    } else {
++    if (key <= D) {
++        open_view(label, screen, screen->soft[key - 1], key);
++    } else if (key == BACK) {
++        open_view(label, screen, screen->hard_back, key);
++    } else if (screen->cursor && key == OK) {
++        open_view(label, screen, screen->destinations[handheld_state.focus], key);
++    } else if (screen->cursor) {
+         move_focus(label, key, screen->count);
+     }
+ }
+--- a/firmware/dsp-v48-native-menu/smoke.c
++++ b/firmware/dsp-v48-native-menu/smoke.c
+@@ -62,7 +62,7 @@
+ #endif
+ static struct layout_label {
+     struct stock_label label;
+-    char text[52];
++    char text[192];
+     int x, y, w, h;
+     unsigned hidden, bg, opacity, fg, align, pad_top, pad_left, radius;
+     const struct image_desc *image;
+@@ -102,7 +102,6 @@
+ } proof_timer;
+ extern int stock_first_press(void *group, uint32_t key);
+ extern void stock_factory_dispatch(const struct stock_event *event);
+-extern void climate_render_value(const char *reading, bool stale);
+ 
+ static unsigned panel_bg, panel_opacity, icon_hidden, initial_label_hidden;
+ #endif
+@@ -393,7 +392,8 @@
+ {
+     struct layout_label *child = layout_child(object, selector);
+ #ifdef HANDHELD_POLISH
+-    const void *expected = child == &layout_labels[0] && spec.count != 1 ? stock_menu_font : stock_compact_font;
++    (void)child;
++    const void *expected = stock_compact_font;
+ #else
+     (void)child;
+     const void *expected = stock_menu_font;
+@@ -533,6 +533,7 @@
+     stock_dispatch_report(&report);
+ }
+ 
++#ifndef HANDHELD_LAYOUT
+ static int match_frame(uint8_t screen, uint8_t control, uint32_t ticks)
+ {
+     static const uint8_t prefix[] = {11, 0, 0x7e, 'U', 'R', 1, 1};
+@@ -543,6 +544,7 @@
+                          (uint32_t)last_frame[11] << 16 | (uint32_t)last_frame[12] << 24;
+     return last_frame[7] == screen && last_frame[8] == control && timestamp == ticks;
+ }
++#endif
+ #endif
+ 
+ #ifdef HANDHELD
+@@ -771,97 +773,49 @@
+     fail_at = alloc_attempts = 0;
+ }
+ 
+-static int check_office_controls(void)
+-{
++struct screen {
++    const char *title, *readouts;
++    const char *tiles[4], *captions[4];
++    uint8_t destinations[4], soft[4];
++    uint8_t hard_back, count, cursor, parent, parent_focus, has_actions;
++};
++#include "authored_menu.inc"
++
++static int check_frame(unsigned view, unsigned focus)
++{
++    const struct screen *screen = &screens[view];
+     struct layout_label *title = &layout_labels[0];
+-    struct layout_label *mode = &layout_labels[1];
++    struct layout_label *status = &layout_labels[1];
+     struct layout_label *slots = &layout_labels[3];
+-    unsigned events = sent;
+-
+-    /* Start at Activities with Scenes focused. Enter Room controls, then Lights. */
+-    press(0x20, 100);
+-    press(0x80, 101);
+-    press(0x200, 102);
+-    CHECK(equal(title->text, "Room controls"));
+-    press(0x200, 103);
+-    CHECK(equal(title->text, "Lights") && equal(mode->text, "Device mode") && sent == events);
+-    CHECK(equal(slots[0].text, "A\nToggle") && geometry(&slots[0], 1, 274, 58, 46) &&
+-          slots[1].hidden && slots[2].hidden && equal(slots[3].text, "D\nBack"));
+-
+-    /* Entry, its repeat and release, blank slots, wheel, chord and other keys are inert. */
+-    press(0x200, 104);
+-    raw_report(10, 0x200, 2, 0, 105);
+-    raw_report(10, 0, 0, 0, 106);
+-    press(2, 107);
+-    press(4, 108);
+-    press(3, 109);
+-    press(0x1000, 110);
+-    raw_report(10, 1, 1, 1, 111);
+-    CHECK(sent == events);
+-    press(1, 0x12345678);
+-    CHECK(sent == ++events && match_frame(5, 1, 0x12345678));
+-    raw_report(10, 1, 2, 0, 112);
+-    raw_report(10, 1, 0, 0, 113);
+-    press(1, 114);
+-    CHECK(sent == ++events && match_frame(5, 1, 114));
+-
+-    unsigned delegates = normalized;
+-    press(0x10, 115);
+-    press(0x40, 116);
+-    press(0x4000, 117);
+-    press(0x4001, 118);
+-    active_page = "charge";
+-    press(1, 119);
+-    active_page = stock_nodev_name;
+-    CHECK(normalized == delegates + 5 && sent == events);
+-    press(0x400, 120); /* Physical Back is local in Office. */
+-    CHECK(sent == events && equal(title->text, "Room controls") &&
+-          color_matches(slots[0].bg, 0xd772));
+-
+-    press(0x2000, 121);
+-    CHECK(equal(slots[2].text, "Covers") && color_matches(slots[2].bg, 0xd772));
+-    press(0x200, 122);
+-    CHECK(sent == events && equal(title->text, "Covers") && equal(mode->text, "Menu mode") &&
+-          equal(slots[0].text, "Blinds") && equal(slots[1].text, "Curtains"));
+-    for (unsigned i = 0; i < 2; ++i) {
+-        if (i)
+-            press(0x80, 123);
+-        press(0x200, 124);
+-        CHECK(equal(title->text, i ? "Curtains" : "Blinds") && equal(mode->text, "Device mode"));
+-        CHECK(equal(slots[0].text, "A\nOpen") && equal(slots[1].text, "B\nClose") &&
+-              equal(slots[2].text, "C\nStop") && equal(slots[3].text, "D\nBack"));
+-        raw_report(10, 0x200, 2, 0, 125);
+-        raw_report(10, 0, 0, 0, 126);
+-        CHECK(sent == events);
+-        for (unsigned key = 1; key <= 3; ++key) {
+-            unsigned mask = 1u << (key - 1);
+-            uint32_t timestamp = 0x10203040 + 3 * i + key;
+-            press(mask, timestamp);
+-            CHECK(sent == ++events && match_frame(6 + i, key, timestamp));
+-            raw_report(10, mask, 2, 0, 127);
+-            raw_report(10, mask, 0, 0, 128);
++    struct layout_label *readouts = &layout_labels[7];
++    struct layout_label *footer = &layout_labels[8];
++    CHECK(equal(title->text, screen->title) && geometry(title, 14, 22, 174, 18));
++    CHECK(status->hidden == !screen->has_actions);
++    if (screen->readouts)
++        CHECK(equal(readouts->text, screen->readouts) && !readouts->hidden);
++    else
++        CHECK(readouts->hidden);
++    for (unsigned i = 0; i < 4; ++i) {
++        if (screen->tiles[i]) {
++            CHECK(equal(slots[i].text, screen->tiles[i]) &&
++                  geometry(&slots[i], i & 1 ? 123 : 14, i & 2 ? 145 : 78, 103, 58));
++            CHECK(color_matches(slots[i].bg, screen->cursor && i == focus ? 0xd772 : 0x1903));
++        } else {
++            CHECK(slots[i].hidden);
+         }
+-        press(8, 129);
+-        CHECK(sent == events && equal(title->text, "Covers") && color_matches(slots[i].bg, 0xd772));
+-    }
+-    press(0x400, 130);
+-    CHECK(equal(title->text, "Room controls") && color_matches(slots[2].bg, 0xd772));
+-
+-    press(0x80, 131);
+-    press(0x200, 132);
+-    CHECK(sent == events && equal(title->text, "Fan") && equal(mode->text, "Device mode"));
+-    CHECK(equal(slots[0].text, "A\nToggle") && slots[1].hidden && slots[2].hidden);
+-    press(1, 0xf0e0d0c0);
+-    CHECK(sent == ++events && match_frame(8, 1, 0xf0e0d0c0));
+-    raw_report(10, 1, 2, 0, 133);
+-    press(2, 134);
+-    press(4, 135);
+-    press(8, 136);
+-    CHECK(sent == events && equal(title->text, "Room controls") &&
+-          color_matches(slots[3].bg, 0xd772));
+-    press(0x400, 137);
+-    CHECK(sent == events && equal(title->text, "Activities") &&
+-          color_matches(slots[1].bg, 0xd772) && errors == 0);
++        if (screen->captions[i])
++            CHECK(equal(footer[i].text, screen->captions[i]) &&
++                  geometry(&footer[i], i * 60 + 1, 274, 58, 46));
++        else
++            CHECK(footer[i].hidden);
++    }
++    CHECK(sent == 0);
++    return 0;
++}
++
++static int check_authored_navigation(void)
++{
++#include "authored_tests.inc"
+     return 0;
+ }
+ 
+@@ -892,7 +846,7 @@
+     press(1, 0xf3);
+     CHECK(normalized == 4 && allocated == 5744 && !sent);
+     stock_first_press(&group, 0x200);
+-    CHECK(spec.count == MenuChildCount && !allocated && equal(layout_labels[0].text, "Activities"));
++    CHECK(spec.count == MenuChildCount && !allocated && equal(layout_labels[0].text, screens[0].title));
+     raw_report(10, 1, 2, 0, 0xf4);
+     raw_report(10, 0, 0, 0, 0xf5);
+     struct layout_label *startup_battery = &layout_labels[2];
+@@ -903,9 +857,6 @@
+     timer_tick(3000);
+     timer_tick(6000);
+     CHECK(timer_runs == 1 && changes == before && sent == 0);
+-    press(0x80, 0xf6);
+-    CHECK(changes == before + 1 && sent == 0);
+-    CHECK(color_matches(layout_labels[4].bg, 0xd772));
+ 
+     reset_splash_fixture();
+     stock_initial_label(&label, "LCD CHECK.");
+@@ -950,10 +901,7 @@
+     CHECK(!unpack_splash(probe, 3, valid, sizeof valid));
+     CHECK(unpack_splash(probe, sizeof probe, valid, sizeof valid) && probe[3] == 0x55);
+     changes = 1;
+-    struct layout_label *title = &layout_labels[0];
+-    struct layout_label *mode = &layout_labels[1];
+     struct layout_label *feedback = &layout_labels[2];
+-    struct layout_label *slots = &layout_labels[3];
+ #ifdef HANDHELD_COLOR
+     uint16_t stock_white = stock_color_default(0x20);
+     CHECK(stock_white == 0xffff && color_matches(stock_white, 0xffff));
+@@ -992,116 +940,17 @@
+     active_page = stock_nodev_name;
+     battery_report(20);
+     CHECK(feedback_writes == redraws + 1);
+-    CHECK(equal(title->text, "Activities") && geometry(title, 14, 14, 174, TitleHeight));
+-    CHECK(equal(mode->text, "Menu mode") && geometry(mode, 14, 50, 212, 22));
+-    CHECK(color_matches(title->fg, 0xf79d) && color_matches(mode->fg, 0xadb5));
+-    CHECK(equal(slots[0].text, "Watch TV") && geometry(&slots[0], 14, RowOne, 103, 68));
+-    CHECK(equal(slots[1].text, "Room\ncontrols") && slots[1].pad_top == 28 && geometry(&slots[1], 123, RowOne, 103, 68));
+-    CHECK(equal(slots[2].text, "Scenes") && geometry(&slots[2], 14, RowTwo, 103, TileHeight) && slots[3].hidden);
+-    CHECK(color_matches(slots[0].bg, 0xd772) && color_matches(slots[0].fg, 0x1922) &&
+-          color_matches(slots[1].bg, IdleFill) && color_matches(slots[1].fg, 0xf79d) &&
+-          slots[1].radius == TileRadius);
+-    CHECK(layout_labels[FirstMark].image && layout_labels[FirstMark].image->data_size == 80 &&
+-          !layout_labels[FirstMark].hidden && layout_labels[FirstMark].x == 23 && layout_labels[FirstMark].y == 86);
+-    const struct image_desc *focused_mark = layout_labels[FirstMark].image;
+-    CHECK(slots[0].align == 1 && slots[0].pad_left == 9 && slots[0].opacity == 255 && slots[0].pad_top == TilePad);
+-
+-    press(0x80, 1);    /* Right focuses Room controls, Down finds an empty cell. */
+-    press(0x2000, 2);
+-    CHECK(color_matches(slots[1].bg, 0xd772) && color_matches(slots[0].bg, IdleFill) && changes == 2);
+-    CHECK(layout_labels[FirstMark].image != focused_mark);
+-    const struct image_desc *activity_mark = layout_labels[FirstMark].image;
+-    press(0x200, 3);   /* Open Room controls, focus Climate, then open it. */
+-    CHECK(!layout_labels[FirstMark].hidden && layout_labels[FirstMark].image != activity_mark &&
+-          layout_labels[FirstMark+2].y == 179);
+-    press(0x80, 4);
+-    press(0x200, 5);
+-    CHECK(equal(title->text, "Climate") && equal(slots[0].text, "Current temperature"));
+-    CHECK(layout_labels[FirstMark].hidden && layout_labels[FirstMark+1].hidden);
+-    CHECK(geometry(&slots[0], 14, 105, 212, 20));
+-    CHECK(geometry(&slots[1], 14, 132, 212, 20) && equal(slots[1].text, "--"));
+-    CHECK(geometry(feedback, 14, 159, 212, 21) && equal(feedback->text, "No reading yet"));
+-    CHECK(feedback->align == 1 && color_matches(feedback->fg, 0xadb5));
+-    battery_report(82);
+-    CHECK(equal(feedback->text, "No reading yet") && geometry(feedback, 14, 159, 212, 21));
+-    CHECK(color_matches(slots[0].bg, 0x10a2) && slots[0].align == 1 && slots[2].hidden && slots[3].hidden);
+-    climate_render_value("68.0\xc2\xb0" "F", false);
+-    CHECK(equal(slots[1].text, "68.0\xc2\xb0" "F") && !*feedback->text);
+-    climate_render_value("-9.0\xc2\xb0" "C", true);
+-    CHECK(equal(slots[1].text, "-9.0\xc2\xb0" "C") && equal(feedback->text, "Last known"));
+-    climate_render_value(NULL, false);
+-    CHECK(equal(slots[1].text, "--") && equal(feedback->text, "No reading yet"));
+-    unsigned drawings = changes;
+-    press(0x200, 50);
+-    press(0x80, 51);
+-    press(1, 52);
+-    CHECK(changes == drawings && sent == 0);
+-    press(0x400, 6);
+-    CHECK(equal(title->text, "Room controls") && color_matches(slots[1].bg, 0xd772));
+-    CHECK(equal(slots[2].text, "Covers") && equal(slots[3].text, "\xef\x80\x93\nFan") &&
+-          geometry(&slots[3], 123, 171, 103, 61));
+-    climate_render_value("68.0\xc2\xb0" "F", false);
+-    CHECK(equal(slots[1].text, "Climate"));
+-    press(0x400, 7);
+-    CHECK(equal(title->text, "Activities") && color_matches(slots[1].bg, 0xd772));
+-    CHECK(equal(feedback->text, "\xef\x89\x81") && feedback->align == 2 &&
+-          geometry(feedback, 198, 22, 28, 18));
+-
+-    press(0x100, 8);
+-    press(0x200, 9);   /* Open TV mode. */
+-    raw_report(10, 0x200, 1, 0, 10);
+-    raw_report(10, 0x200, 2, 0, 11);
+-    raw_report(10, 0, 0, 0, 12);
+-    CHECK(equal(title->text, "Watch TV") && equal(mode->text, "TV mode") && sent == 0);
+-    CHECK(equal(feedback->text, "Hard Back and Home\nstay in TV mode") &&
+-          geometry(feedback, 14, 189, 212, 36));
+-    CHECK(feedback->align == 1 && color_matches(feedback->fg, 0xadb5));
+-    battery_report(100);
+-    CHECK(equal(feedback->text, "Hard Back and Home\nstay in TV mode"));
+-    CHECK(geometry(&layout_labels[PanelNote], 14, 106, 212, 73) &&
+-          equal(layout_labels[PanelNote].text, "TV controls"));
+-    CHECK(geometry(&layout_labels[PanelBody], 26, 141, 152, 36) &&
+-          equal(layout_labels[PanelBody].text, "Direction pad,\nchannel & volume") &&
+-          color_matches(layout_labels[PanelBody].fg, 0xadb5));
+-    CHECK(layout_labels[FirstMark].image->data_size == 160 && layout_labels[FirstMark].x == 189 &&
+-          !layout_labels[FirstMark].hidden && layout_labels[FirstMark+1].hidden &&
+-          layout_labels[FirstMark+2].hidden);
+-    static const char *const captions[] = {"A\nInput", "B\nGuide", "C\nMenu", "D\nBack"};
+-    for (unsigned i = 0; i < 4; ++i) {
+-        CHECK(geometry(&slots[i], i * 60 + FooterX, 274, FooterWidth, 46) &&
+-              equal(slots[i].text, captions[i]));
+-        CHECK(color_matches(slots[i].bg, IdleFill) && color_matches(slots[i].fg, 0xf79d) &&
+-              slots[i].radius == 0 && slots[i].pad_top == 7);
+-    }
+-
+-    press(1, 13);      /* A Input sends a single Home Assistant report. */
+-    CHECK(sent == 1 && match_frame(3, 1, 13));
+-    press(0x400, 14);  /* Hard Back stays in TV mode. */
+-    CHECK(sent == 2 && match_frame(3, 12, 14) && equal(mode->text, "TV mode"));
+-    press(0x800, 15);  /* Hard Home stays in TV mode. */
+-    CHECK(sent == 3 && match_frame(3, 13, 15) && equal(mode->text, "TV mode"));
+-    press(0x1000, 60);  /* Existing stock TV Volume + */
+-    CHECK(sent == 4 && match_frame(3, 16, 60));
+-    press(0x10000, 61); /* Existing stock TV Volume - */
+-    CHECK(sent == 5 && match_frame(3, 17, 61));
+-    press(0x20000, 62); /* Existing stock TV Mute */
+-    CHECK(sent == 6 && match_frame(3, 15, 62));
+-    press(8, 16);      /* D returns locally and restores the Watch TV tile. */
+-    CHECK(equal(title->text, "Activities") && equal(mode->text, "Menu mode"));
+-    CHECK(equal(feedback->text, "\xef\x89\x80") && feedback->align == 2 &&
+-          geometry(feedback, 198, 22, 28, 18));
+-    CHECK(geometry(&slots[0], 14, RowOne, 103, 68) &&
+-          color_matches(slots[0].bg, 0xd772) && slots[3].hidden);
+-    press(0x2000, 17); /* Move to Scenes and verify both nested mark objects. */
+-    press(0x200, 18);
+-    CHECK(equal(title->text, "Scenes") && equal(slots[0].text, "Movie night") &&
+-          equal(slots[1].text, "Evening") && !layout_labels[FirstMark].hidden &&
+-          !layout_labels[FirstMark+1].hidden && layout_labels[FirstMark+2].hidden);
+-    press(0x400, 19);
+-    CHECK(equal(title->text, "Activities") && color_matches(slots[2].bg, 0xd772));
+-    CHECK(sent == 6 && errors == 0);
+-    return check_office_controls();
+-}
++    checked = check_authored_navigation();
++    if (checked)
++        return checked;
++    unsigned n = normalized;
++    press(0x4000, 251);
++    press(0x10, 252);
++    press(0x40, 253);
++    CHECK(normalized == n + 3 && sent == 0 && errors == 0);
++    return 0;
++}
++
+ #else
+ static int smoke_handheld(void)
+ {
+--- /dev/null
++++ b/firmware/dsp-v48-native-menu/authored.py
+@@ -0,0 +1,302 @@
++"""Compile the bounded device projection used by the offline V06 menu."""
++import json
++from hashlib import sha256
++from pathlib import Path
++from struct import unpack_from
++
++# Native stock compact glyphs. Preserve labels for catalog icons without an equivalent.
++GLYPHS = {"power": "\uf011", "minus": "\uf068", "plus": "\uf067", "pause": "\uf04c",
++          "play": "\uf04b", "volume-2": "\uf028", "volume-x": "\uf026"}
++PRESENTATIONS = {"climate", "tv", "fan", "music"}
++FIELDS = {"light_power", "fan_power", "fan_speed", "cover_position", "cover_state",
++          "tv_power", "tv_volume", "tv_mute", "tv_input", "tv_app", "now_playing",
++          "room_temperature", "heat_target", "cool_target", "playback_state"}
++HARD_KEYS = {"up", "down", "left", "right", "ok", "back", "home", "channel_up",
++             "channel_down", "mute", "volume_down", "volume_up"}
++SOFT_KEYS = ("soft_1", "soft_2", "soft_3", "soft_4")
++NONE, BACK = 0, 255
++
++
++def check(condition, context):
++    if not condition:
++        raise SystemExit(f"Unsupported authored menu: {context}")
++
++
++def members(obj, required, optional, context):
++    check(isinstance(obj, dict) and required <= obj.keys() <= required | optional, context)
++
++
++def c_string(value):
++    if value is None:
++        return "NULL"
++    return '"' + "".join(f"\\{b:03o}" if b >= 127 else
++                         {10: "\\n", 34: '\\"', 92: "\\\\"}.get(b, chr(b))
++                         for b in value.encode("utf-8")) + '"'
++
++
++def font_metrics(stock):
++    def read(fmt, address):
++        return unpack_from(fmt, stock, address - 0x20000000)
++    font = 0x20060a70
++    check(read("<HH", font + 8) == (16, 3), "unexpected stock compact font")
++    descriptor, = read("<I", font + 16)
++    _, glyphs, cmap = read("<III", descriptor)
++    start, count, first = read("<IHH", cmap)
++    check((start, count, first) == (32, 95, 1), "unexpected ASCII character map")
++    indices = {chr(start + i): first + i for i in range(count)}
++    start, _, first, offsets, _, count = read("<IHHIIH", cmap + 20)
++    indices.update({chr(start + offset): first + i
++                    for i, offset in enumerate(read(f"<{count}H", offsets))})
++    return {char: (read("<I", glyphs + index * 16 + 4)[0] + 15) // 16
++            for char, index in indices.items()}
++
++
++def compile_package(raw, digest, stock, work):
++    check(sha256(raw).hexdigest() == digest, "input does not match the supplied SHA-256")
++    check(0 < len(raw) <= 8192, "device package length")
++    try:
++        package = json.loads(raw)
++        canonical = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
++        check(raw == canonical.encode(), "use the original canonical device projection bytes")
++    except (ValueError, UnicodeError) as error:
++        raise SystemExit(f"Invalid device JSON: {error}") from error
++    members(package, {"format", "version", "entry", "pages"}, set(), "device projection root")
++    version = package["version"]
++    check(package["format"] == "almost-universal-menu" and type(version) is int
++          and version in (1, 2, 3), "format or version")
++    pages, entry = package["pages"], package["entry"]
++    check(isinstance(pages, dict) and 1 <= len(pages) <= 16, "page count")
++    check(all(key.isascii() and key.isdecimal() and 1 <= int(key) <= 255 and
++              str(int(key)) == key for key in pages), "page IDs")
++    check(type(entry) is int and str(entry) in pages, "entry page")
++    pages = {int(key): value for key, value in pages.items()}
++    ids = [entry, *sorted(pages.keys() - {entry})]
++    indexes = {page: index for index, page in enumerate(ids)}
++    if version == 3:
++        icons = set(json.loads((Path(__file__).with_name(
++            "authored-icons.json")).read_text()))
++    else:
++        icons = set()
++    glyphs = font_metrics(stock)
++    report = {"sha256": digest, "version": version, "entry": entry, "pages": {},
++              "disabled_actions": [], "icons": {"supported": [], "text_only": [], "physical_only": []}}
++    routes = {page: [] for page in ids}
++
++    def label(value, max_bytes, where):
++        check(isinstance(value, str) and value.strip() == value and 1 <= len(value.encode()) <= max_bytes
++              and all(char.isprintable() for char in value), f"{where} label")
++        return value
++
++    def width(value):
++        check(all(char in glyphs for char in value), f"label lacks a compact glyph: {value!r}")
++        return sum(glyphs[char] for char in value)
++
++    def fits(value, limit, where):
++        check(all(width(line) <= limit for line in value.split("\n")), f"{where} does not fit at 16 px")
++        return value
++
++    def icon(obj, where, *, render=True, physical_only=False):
++        if "icon" not in obj:
++            return ""
++        key = obj["icon"]
++        check(isinstance(key, str) and key in icons, f"{where} icon")
++        glyph = GLYPHS.get(key, "") if render else ""
++        if glyph:
++            check(glyph in glyphs, f"{where} stock icon unavailable")
++        role = "physical_only" if physical_only else "supported" if glyph else "text_only"
++        report["icons"][role].append([where, key])
++        return glyph + " " if glyph else ""
++
++    def behavior(obj, page, focus, where):
++        keys = {"link", "back", "action"} & obj.keys()
++        check(len(keys) <= 1, f"{where} has multiple behaviors")
++        if "action" in keys:
++            check(obj["action"] is True, f"{where} action marker")
++            report["disabled_actions"].append(where)
++        if "back" in keys:
++            check(obj["back"] is True, f"{where} Back marker")
++            return BACK
++        if "link" in keys:
++            target = obj["link"]
++            check(type(target) is int and target in pages, f"{where} target")
++            if target != page:
++                routes[page].append((target, focus, where))
++                return indexes[target] + 1
++        return NONE
++
++    parsed = {}
++    for page in ids:
++        obj = pages[page]
++        where = f"page {page}"
++        required = {"title", "controls", "fields"}
++        required |= {"mode"} if version == 1 else {"layout", "dpad", "items"}
++        members(obj, required, {"icon", "presentation"} if version == 3 else set(), where)
++        presentation = obj.get("presentation")
++        check("presentation" not in obj or isinstance(presentation, str) and presentation in PRESENTATIONS,
++              f"{where} presentation")
++        title = fits(icon(obj, where) + label(obj["title"], 24, where + " title"), 174, where)
++        if version == 1:
++            check(obj["mode"] in ("device", "menu"), f"{where} mode")
++            dpad = "device" if obj["mode"] == "device" else "none"
++        else:
++            check(obj["layout"] == "tiles", f"{where} only supports the tile layout")
++            dpad = obj["dpad"]
++        check(dpad in ("cursor", "device", "none"), f"{where} D-pad role")
++        controls = obj["controls"]
++        check(isinstance(controls, dict) and controls.keys() <= HARD_KEYS | set(SOFT_KEYS),
++              f"{where} control IDs")
++        captions, soft = [None] * 4, [0] * 4
++        hard_back = BACK
++        for key, item in controls.items():
++            context = f"{where} {key}"
++            required = {"label"} if key in SOFT_KEYS else set()
++            optional = {"label", "link", "back", "action"} | ({"icon"} if version == 3 else set())
++            members(item, required, optional, context)
++            text = label(item["label"], 16, context) if "label" in item else ""
++            glyph = icon(item, context, render=key in SOFT_KEYS, physical_only=key not in SOFT_KEYS)
++            if key in SOFT_KEYS:
++                i = SOFT_KEYS.index(key)
++                letter = chr(65 + i)
++                caption = letter + "\n" + glyph + text
++                if glyph and width(glyph + text) > 56:
++                    caption = letter + " " + glyph.rstrip() + "\n" + text
++                captions[i] = fits(caption, 56, context)
++                soft[i] = behavior(item, page, None, context)
++            elif key == "back":
++                hard_back = behavior(item, page, None, context) if {"back", "link", "action"} & item.keys() else BACK
++            else:
++                check("link" not in item and "back" not in item,
++                      f"{context} local binding on an unsupported hard key")
++                behavior(item, page, None, context)
++
++        fields = obj["fields"]
++        check(isinstance(fields, dict) and fields.keys() <= {"1", "2", "3", "4"}, f"{where} field IDs")
++        lines = []
++        for key, item in fields.items():
++            context = f"{where} readout {key}"
++            members(item, {"kind", "label"}, {"icon"} if version == 3 else set(), context)
++            check(isinstance(item["kind"], str) and item["kind"] in FIELDS, f"{context} kind")
++            text = icon(item, context) + label(item["label"], 16, context)
++            separator = ": " if width(text + ": Unavailable") <= 212 else "\n"
++            lines.append(fits(text + separator + "Unavailable", 212, context))
++        check(sum(text.count("\n") + 1 for text in lines) <= 4, f"{where} readout height")
++
++        items = obj.get("items", [])
++        check(isinstance(items, list) and len(items) <= 4, f"{where} supports at most four tiles")
++        check(dpad != "cursor" or bool(items), f"{where} cursor requires at least one tile")
++        tile_labels, destinations, seen = [], [], set()
++        for i, item in enumerate(items):
++            context = f"{where} tile {i + 1}"
++            optional = {"link", "back", "action"} | ({"icon"} if version == 3 else set())
++            members(item, {"id", "label"}, optional, context)
++            identity = item["id"]
++            check(type(identity) is int and 1 <= identity <= 255 and identity not in seen, f"{context} ID")
++            seen.add(identity)
++            text = label(item["label"], 16, context)
++            text = icon(item, context) + text
++            if width(text) > 95:
++                for offset in reversed(range(len(text))):
++                    if text[offset] == " " and width(text[:offset]) <= 95 and width(text[offset + 1:]) <= 95:
++                        text = text[:offset] + "\n" + text[offset + 1:]
++                        break
++            tile_labels.append(fits(text, 95, context))
++            check(dpad == "cursor" or not ({"link", "back", "action"} & item.keys()),
++                  f"{context} behavior with an inactive cursor")
++            destinations.append(behavior(item, page, i, context))
++        actions = any(entry.startswith(where + " ") for entry in report["disabled_actions"])
++        parsed[page] = (title, tile_labels, captions, lines, dpad, destinations, soft, hard_back, actions)
++        report["pages"][page] = {"title": obj["title"], "dpad": dpad, "layout": obj.get("layout", "tiles"),
++                                 "presentation": presentation, "fields": len(lines),
++                                 "routes": [edge[0] for edge in routes[page]]}
++    parents = {entry: (0, 0)}
++    pending = [entry]
++    while pending:
++        source = pending.pop()
++        for target, focus, context in routes[source]:
++            check(target not in parents, f"{context} needs shared-page or cyclic history")
++            check(focus is not None or parsed[source][4] != "cursor" or len(parsed[source][1]) == 1,
++                  f"{context} requires remembering variable parent focus")
++            parents[target] = (indexes[source], focus or 0)
++            pending.append(target)
++    check(len(parents) == len(ids), "projection contains unreachable pages")
++
++    emitted = []
++    for page in ids:
++        title, tiles, captions, lines, dpad, links, soft, hard_back, actions = parsed[page]
++        parent, focus = parents[page]
++        emitted.append("    {" + ", ".join((c_string(title), c_string("\n".join(lines) or None),
++                        "{" + ", ".join(map(c_string, tiles or [None])) + "}",
++                        "{" + ", ".join(map(c_string, captions)) + "}",
++                        "{" + ", ".join(map(str, links or [0])) + "}",
++                        "{" + ", ".join(map(str, soft)) + "}",
++                        str(hard_back), str(len(tiles)), str(int(dpad == "cursor")), str(parent), str(focus), str(int(actions)))) + "},")
++    (work / "authored_menu.inc").write_text("static const struct screen screens[] = {\n" +
++                                             "\n".join(emitted) + "\n};\n")
++    write_fixture(work, ids, parsed, routes)
++    return report
++
++
++def write_fixture(work, ids, parsed, routes):
++    """Exercise every rendered page and local route using stock companion reports."""
++    indexes = {page: index for index, page in enumerate(ids)}
++    masks = {"soft_1": 1, "soft_2": 2, "soft_3": 4, "soft_4": 8, "back": 1 << 10}
++    left, right, up, down, ok = 1 << 8, 1 << 7, 1 << 5, 1 << 13, 1 << 9
++    tests = []
++
++    def expect(page, focus):
++        tests.append(f"    CHECK(check_frame({indexes[page]}, {focus}) == 0);")
++
++    def press(mask, page, focus):
++        tests.append(f"    press({mask:#x}, {len(tests) + 1});")
++        expect(page, focus)
++
++    def move(page, start, end):
++        if start & 1 and not end & 1:
++            start ^= 1
++            press(left, page, start)
++        if start & 2 != end & 2:
++            start ^= 2
++            press(down if start & 2 else up, page, start)
++        if start != end:
++            press(right, page, end)
++        return end
++
++    def visit(page):
++        _, tiles, _, _, dpad, links, soft, _, _ = parsed[page]
++        focus = 0
++        expect(page, focus)
++        for mask in (1 << 11, 1 << 17, 1 << 12, 1 << 16, 1 << 15, 1 << 18):
++            press(mask, page, focus)
++        for index, destination in enumerate(soft):
++            if destination == NONE:
++                press(1 << index, page, focus)
++        if dpad != "cursor":
++            for mask in (left, right, up, down, ok):
++                press(mask, page, 0)
++        for target, tile, context in routes[page]:
++            if tile is not None:
++                focus = move(page, focus, tile)
++                mask = ok
++            else:
++                mask = masks[context.split()[-1]]
++            press(mask, target, 0)
++            tests.append(f"    raw_report(10, {mask:#x}, 2, 0, {len(tests) + 1});")
++            expect(target, 0)
++            press(mask, target, 0)
++            visit(target)
++            child_soft, child_back = parsed[target][6:8]
++            exits = [key for key, destination in zip(masks.values(), (*child_soft, child_back))
++                     if destination == BACK]
++            check(exits, f"page {target} has no local Back key in this bench")
++            press(exits[0], page, focus)
++            for exit_key in exits[1:]:
++                press(mask, target, 0)
++                press(exit_key, page, focus)
++        if dpad == "cursor" and all(destination in (NONE, BACK) for destination in links):
++            for tile in range(len(tiles)):
++                focus = move(page, focus, tile)
++                if links[tile] == NONE:
++                    press(ok, page, focus)
++
++    visit(ids[0])
++    (work / "authored_tests.inc").write_text("\n".join(tests) + "\n")
+--- /dev/null
++++ b/firmware/dsp-v48-native-menu/authored-icons.json
+@@ -0,0 +1 @@
++["air-vent","arrow-down","arrow-left","arrow-right","arrow-up","battery-charging","battery-full","battery-low","battery-medium","blinds","cable","check","circle-alert","clapperboard","curtains","door-open","droplets","fan","flame","gauge","grid-2x2","headphones","house","info","lamp","lightbulb","loader-circle","menu","minus","monitor-play","music-2","pause","play","plug","plus","power","radio","settings","skip-back","skip-forward","snowflake","speaker","square","thermometer","tv","undo-2","volume-1","volume-2","volume-x","wifi","wifi-off","wind"]

@@ -1,22 +1,20 @@
-# Almost Universal 0.1.20 send-only for Home Assistant
+# Almost Universal 0.1.21 send-only for Home Assistant
+
+**0.1.21 is the more mature send-only version.** The V06 runs a local menu and sends button presses to Home Assistant. Live entity readings on the handset are part of the separate 0.2.x read/write version, which is still in development. [Read/write development](https://github.com/chstech1/almost-universal/tree/read-write)
 
 ## Install
 
-Use Home Assistant 2026.11.2 or newer. Add `chstech1/almost-universal` to HACS as an **Integration** custom repository and select **v0.1.20**. For a manual installation, download and extract `almost-universal-ha-0.1.20.zip` from the GitHub release. Copy its `custom_components/ununiversal_remote` directory into your Home Assistant configuration's `custom_components` directory. Restart Home Assistant and add **Almost Universal** in **Settings → Devices & services**. A clean entry can open **Remote Menus → Menu Builder** immediately.
+Use Home Assistant Core **2026.11.2 or newer**. Add `chstech1/almost-universal` to HACS as an **Integration** custom repository and choose **v0.1.21**. For a manual install, extract `almost-universal-ha-0.1.21.zip` from the release and copy `custom_components/ununiversal_remote` into the Home Assistant configuration's `custom_components` folder. Restart Home Assistant and add **Almost Universal** in **Settings → Devices & services**. [Release downloads](https://github.com/chstech1/almost-universal/releases/tag/v0.1.21) · [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/)
 
-For an existing entry, keep its domain `ununiversal_remote` and entry in place. The update reads the previous fixed bindings and draft store. A legacy replacement-ARM, marker or v1 Bluetooth selection stays disconnected. Open **Configure** to select the supported stock profile. The MQTT simulator remains available separately for existing simulator setups. Tagged authored action authorization is session-only and must be enabled again after reload.
+If you are upgrading, keep your existing integration entry. The domain `ununiversal_remote` still loads saved draft menus and fixed bindings. Select **Stock ARM v4.8 · Almost Universal handheld** on the entry to pair the V06. Use **Add integration** with a distinct remote ID for each additional handset. Legacy DSP users can use the fixed bindings with their matching firmware. [0.1.20 fixed-profile guide](https://github.com/chstech1/almost-universal/blob/v0.1.20/docs/send-only-home-assistant.md)
 
-[HACS integration requirements](https://www.hacs.xyz/docs/publish/integration/) · [Home Assistant brand assets](https://contributors.home-assistant.io/core/integrations/brands/)
+## Build and test a menu
 
-## Connect and test the fixed 0.1.20 DSP
+- **Build a starter menu** places three or four device templates on Home. The seven templates are Watch TV, Music, Climate, Fan, Room Lights, Shades & Blinds, and Scenes. They suggest physical key actions based on what your selected device supports. **Template devices** refreshes suggestions and preserves manual overrides.
+- In **Commands**, check one page or all pages, and repair unavailable entity targets. **Preview & Test** can simulate a press. Arming **Live Test** sends a real Home Assistant command.
+- Turn on **Show Favorites on Home** to add a Favorites row. Use **Add to Favorites** on a configured command. **Button color** on a screen item or soft key can override its theme.
+- **Export JSON** backs up the editable draft and entity bindings. **Export device package** saves the layout projection for offline use. The firmware workspace compiles the revision saved in Home Assistant.
 
-1. Verify that your V06 has the exact fixed 0.1.20 DSP and stock v4.8 ARM described in the [firmware instructions](send-only-firmware.md). In the Almost Universal entry's **Configure** dialog, choose **Stock ARM v4.8 · Almost Universal handheld**. Enter the normal Bluetooth address reported by Home Assistant and the first six manufacturer-data bytes under company ID 2409 (`0x0969`). The same device must supply both. This profile uses a connectable Home Assistant Bluetooth adapter or active proxy and leaves MQTT off.
-2. In **Remote Menus → Fixed bindings**, bind **Lights → A** to a disposable test switch and save. In **Developer Tools → Events**, listen for `ununiversal_remote_input`.
-3. On the handset open **Room controls → Lights** and press A once. Expect one event for transport `stock_v48_handheld`, screen `lights`, and button `toggle`, and one switch transition. A repeated copy of that report on the same connection gets ignored. After reconnect, verify a fresh press produces one new event and one transition.
-4. Assign the remaining fixed report slots as needed. The firmware handles screen navigation and captions. Climate and Scenes are placeholders on this DSP. The published profile needs no authored deployment manifest or service action.
+## Flash the handset
 
-## Design and test in Home Assistant
-
-**Menu Builder** previews page titles, navigation, and command assignments. Templates add controls supported by the selected entities. Simulation identifies the configured action and calls no Home Assistant service. **Live Test** sends a real command after you arm it and reports its outcome. **Export JSON** preserves the editable draft and entity bindings. **Export device package** downloads the portable layout for offline use. Older drafts retain their saved readout definitions for compatibility.
-
-If a separately verified command-only authored DSP build supplies an `authored_actions_v1` manifest, an administrator can explicitly enable it through `ununiversal_remote.handheld_actions` in **Developer Tools → Actions**. It requires a matching saved draft revision, layout, binding fingerprint, Bluetooth identity and tag. `status` checks readiness and `disable` ends the authorization. A saved edit or reload revokes the prior authorization. After reconnect, readiness waits for the first matching command. The fixed 0.1.20 DSP uses the fixed bindings above. The release ships no private manifest or template with preassigned Home Assistant entities.
+The **Firmware** workspace in **Remote Menus → Menu builder** builds and flashes the saved draft over Bluetooth. The managed DSP opens Home on startup. Opening the last page after wake and displaying a logo only on cold starts are still under test. [First and subsequent firmware flashes](send-only-firmware-builder.md) · [V06 wake retention notes](../firmware/dsp-v48-display-check/RETENTION.md)

@@ -18,6 +18,7 @@ from homeassistant.setup import async_setup_component
 from .authored_actions import (
     AUTHORED_BUTTON_EVENT, AUTHORED_TILE_EVENT, AuthoredActionsPin, AuthoredDispatch, AuthoredPress,
 )
+from .firmware_jobs import FirmwareJobs
 from .menu import (
     BUTTON_IDS,
     CONTROLS,
@@ -61,6 +62,7 @@ class Remote:
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
         self._authored_dispatch = None
         self.drafts = DraftStore(hass, entry.entry_id, on_commit=self._draft_saved)
+        self.firmware = FirmwareJobs(self)
         self._page_entries = None
         self.tv_entry_action = None
         self.lock = asyncio.Lock()
@@ -133,6 +135,7 @@ class Remote:
 
     async def stop(self):
         """Unsubscribe and stop accepting actions before unloading."""
+        self.firmware.closed = True
         self._authored_dispatch = None
         if self._page_entries is not None:
             self._page_entries.close()
@@ -185,7 +188,16 @@ class Remote:
     def _draft_saved(self):
         if self._page_entries is not None:
             self._page_entries.close()
+        if not (self._authored_dispatch and self._authored_dispatch.installed):
+            self._clear_authored_dispatch()
+
+    def _clear_authored_dispatch(self):
         self._authored_dispatch = None
+
+    def _prepare_handoff(self):
+        if self._page_entries is not None:
+            self._page_entries.close()
+        self._clear_authored_dispatch()
 
     async def make_page_entry_session(self, activation, revision, generation, layout_sha256):
         """Bind a transport-supplied acknowledgement to the exact current saved draft."""
@@ -217,7 +229,7 @@ class Remote:
         acknowledged = (connected and page_entry is not None and page_entry.activation is activation
                         and page_entry.active and page_entry.revision == saved_revision)
         dispatch = self._authored_dispatch
-        enabled = dispatch is not None and dispatch.pin.revision == saved_revision
+        enabled = dispatch is not None and (dispatch.installed or dispatch.pin.revision == saved_revision)
         pinned = enabled and connected and dispatch.activation is activation
         return {
             "paired_address": self.ble_address or None,
@@ -361,21 +373,23 @@ class Remote:
             if effect:
                 self.effects.put_nowait((effect, None))
 
-    async def handheld_actions(self, mode, context, manifest=None):
+    async def handheld_actions(self, mode, context, manifest=None, *, firmware_update=False, installed=None):
         """Enable one pinned set of authored actions until reload, save, or disable."""
         async with self.lock:
             if mode == "enable":
+                if self.firmware.deploying and not firmware_update:
+                    raise ValueError("Wait for the Bluetooth deployment to finish.")
                 pin = AuthoredActionsPin.parse(manifest)
                 if (self.ble_mode != STOCK_HANDHELD_MODE or not isinstance(self.ble, StockRemote)
                         or self.ble.address.casefold() != pin.address
                         or self.ble.manufacturer_id.hex() != pin.manufacturer_id):
                     raise ValueError("The deployment manifest must match the configured stock handheld.")
                 async with self.drafts.locked_snapshot() as saved:
-                    actions = pin.actions(saved)
+                    actions = pin.actions(installed if installed is not None else saved)
                     activation = self.ble.active
                     if not self.ble.is_active(activation):
                         raise ValueError("Connect the configured handheld before enabling authored actions.")
-                    self._authored_dispatch = AuthoredDispatch(pin, context, actions, activation)
+                    self._authored_dispatch = AuthoredDispatch(pin, context, actions, activation, installed=installed is not None)
             elif mode == "disable":
                 self._authored_dispatch = None
             saved = await self.drafts.load()
@@ -400,7 +414,8 @@ class Remote:
         dispatch = press.dispatch
         async with self.drafts.locked_snapshot() as saved:
             if (self._authored_dispatch is not dispatch or dispatch.activation is not activation
-                    or not self.ble.is_active(activation) or saved["revision"] != dispatch.pin.revision):
+                    or not self.ble.is_active(activation)
+                    or (not dispatch.installed and saved["revision"] != dispatch.pin.revision)):
                 return
             action = dispatch.actions[press.key]
             state = self.hass.states.get(action["target"])
